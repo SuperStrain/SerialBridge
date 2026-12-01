@@ -35,6 +35,9 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
     private Task? _initializationTask;
     private bool _ready;
 
+    /// <summary>Chromium 焦点落位是异步的：给 IME 线程挂接留出短重试窗口。</summary>
+    private const int ImeBridgeRetryCount = 8;
+
     private static SolidColorBrush FrozenBrush(string hex)
     {
         var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
@@ -80,8 +83,15 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
             CommandPaletteWindow.PresetsSaved -= OnPresetsSaved;
             _commandBarCancellation?.Cancel();
             OpenWindows.Remove(session.Id);
+            WebView2ImeThreadBridge.Detach();
             _ = CleanupWebViewAsync();
         };
+        // IME 浮窗拖动修复：焦点进出 WebView2 时维护 Chromium 线程的输入队列挂接
+        // （详见 WebView2ImeThreadBridge——浮窗宿主线程与前台窗口线程不同会拿不到完整捕获）。
+        Web.GotFocus += (_, _) => AttachImeBridgeWithRetry();
+        Web.LostFocus += (_, _) => WebView2ImeThreadBridge.Detach();
+        Activated += (_, _) => AttachImeBridgeWithRetry();
+        Deactivated += (_, _) => WebView2ImeThreadBridge.Detach();
         _session.Received += OnDeviceData;
         CommandPaletteWindow.PresetsSaved += OnPresetsSaved;
         CommandBarHost.Visibility = AppServices.Settings.General.ShowCommandBar
@@ -173,9 +183,22 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
                 () => Web.Visibility = Visibility.Visible,
                 () => TerminalLoadingHost.Visibility = Visibility.Collapsed);
             Web.Focus();
+            AttachImeBridgeWithRetry();
             // 回放最近输出：从打开时刻起的数据会实时写入，无需回放
             _viewModel.NoteReceived(0); // Refresh the real transport state, including remote disconnects.
         });
+    }
+
+    /// <summary>焦点进入 WebView2 后，等待跨进程焦点 hwnd 稳定再挂接 IME 浮窗线程。</summary>
+    private async void AttachImeBridgeWithRetry()
+    {
+        for (var attempt = 0; attempt < ImeBridgeRetryCount && !_lifetime.IsClosing; attempt++)
+        {
+            await Task.Delay(120);
+            if (_lifetime.IsClosing) return;
+            WebView2ImeThreadBridge.AttachForFocusInside(
+                new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        }
     }
 
     private async Task CleanupWebViewAsync()
