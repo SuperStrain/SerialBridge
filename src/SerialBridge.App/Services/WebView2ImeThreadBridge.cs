@@ -23,7 +23,10 @@ internal static class WebView2ImeThreadBridge
         try
         {
             if (rootWindow == IntPtr.Zero) return;
-            if (!GetGUIThreadInfo(0, out var info) || info.HwndFocus == IntPtr.Zero) return;
+            // GetGUIThreadInfo 文档要求调用前初始化 cbSize，并以 ref 传入。
+            var info = new GUITHREADINFO();
+            info.CbSize = Marshal.SizeOf<GUITHREADINFO>();
+            if (!GetGUIThreadInfo(0, ref info) || info.HwndFocus == IntPtr.Zero) return;
             // 只处理焦点仍在本窗口树内的情况（含 WebView2 的跨进程子窗口）。
             if (GetAncestor(info.HwndFocus, GaRoot) != rootWindow) return;
             uint focusThread = GetWindowThreadProcessId(info.HwndFocus, out _);
@@ -78,7 +81,7 @@ internal static class WebView2ImeThreadBridge
     private struct RECT { public int Left, Top, Right, Bottom; }
 
     [DllImport("user32.dll")]
-    private static extern bool GetGUIThreadInfo(uint idThread, out GUITHREADINFO info);
+    private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
