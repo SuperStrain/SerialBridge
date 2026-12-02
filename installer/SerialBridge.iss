@@ -49,7 +49,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\{#AppExeName}"; Flags: nowait skipifdoesntexist; Check: IsSilentUpdate
+; Keep the WebView2 host at the original user's integrity level after an update.
+Filename: "{app}\{#AppExeName}"; Flags: nowait runasoriginaluser skipifdoesntexist; Check: IsSilentUpdate
 
 [UninstallDelete]
 ; 卸载时不删除 %AppData%\SerialBridge（用户配置与日志），由用户手动决定是否清理
