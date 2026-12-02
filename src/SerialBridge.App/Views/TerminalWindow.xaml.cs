@@ -58,13 +58,42 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         if (OpenWindows.TryGetValue(id, out var existing))
         {
             existing._viewModel.RefreshStatus();
-            existing.Activate();
+            existing.BringTerminalToFront();
             return;
         }
         var window = new TerminalWindow(create());
         OpenWindows[id] = window;
         window.Show();
     }
+
+    // A user explicitly clicked the terminal button. Restore the existing
+    // window and raise its native Z-order, without moving it to another monitor
+    // or leaving it permanently topmost.
+    private void BringTerminalToFront()
+    {
+        if (_lifetime.IsClosing) return;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+
+        Activate();
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            const uint SwpNoSize = 0x0001;
+            const uint SwpNoMove = 0x0002;
+            const uint SwpNoActivate = 0x0010;
+            const uint SwpNoOwnerZOrder = 0x0200;
+            // HWND_TOP is a one-time raise in the ordinary window band.
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                SwpNoSize | SwpNoMove | SwpNoActivate | SwpNoOwnerZOrder);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter,
+        int x, int y, int width, int height, uint flags);
 
     private TerminalWindow(ITerminalSession session)
     {
