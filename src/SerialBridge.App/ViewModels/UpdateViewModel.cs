@@ -48,17 +48,35 @@ public partial class UpdateViewModel : ObservableObject
     public UpdateService Updater => _updater;
 
     private UpdateInfo? _cachedInfo;
+    private readonly SemaphoreSlim _checkGate = new(1, 1);
 
     /// <summary>
     /// 启动 30 秒与每 30 分钟的静默检查入口。返回检查到的版本（跳过版本/无更新/失败均为 null）。
     /// </summary>
     public async Task<string?> CheckSilentlyAsync()
     {
-        var info = await _updater.CheckForUpdateAsync();
-        if (info is null) return null;
-        if (info.Version == _skippedVersion) return null;
-        ShowBadge(info);
-        return info.Version;
+        var result = await CheckAndPublishAsync(manual: false);
+        return result.Info is { } info && info.Version != _skippedVersion ? info.Version : null;
+    }
+
+    /// <summary>显式检查可重新显示用户此前跳过的版本；自动检查仍遵守跳过设置。</summary>
+    public Task<UpdateCheckResult> CheckManuallyAsync() => CheckAndPublishAsync(manual: true);
+
+    private async Task<UpdateCheckResult> CheckAndPublishAsync(bool manual)
+    {
+        await _checkGate.WaitAsync();
+        try
+        {
+            var result = await _updater.CheckUpdateDetailedAsync();
+            if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Info is { } info &&
+                (manual || info.Version != _skippedVersion))
+                ShowBadge(info);
+            return result;
+        }
+        finally
+        {
+            _checkGate.Release();
+        }
     }
 
     private void ShowBadge(UpdateInfo info)

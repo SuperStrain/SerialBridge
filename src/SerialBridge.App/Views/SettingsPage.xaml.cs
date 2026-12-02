@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using SerialBridge.App.Services;
+using SerialBridge.App.ViewModels;
 using SerialBridge.Core.Logging;
 using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
@@ -17,10 +18,11 @@ public partial class SettingsPage : UserControl
     public SettingsPage()
     {
         InitializeComponent();
-        _viewModel.UpdateService = new UpdateService(new AppUpdateEnvironment());
         _viewModel.AutoCheckUpdates = AppServices.Settings.General.AutoCheckUpdates;
         DataContext = _viewModel;
     }
+
+    internal void BindUpdate(UpdateViewModel? update) => _viewModel.Update = update;
 
     private void OnOpenLogDir(object sender, RoutedEventArgs e)
     {
@@ -94,7 +96,7 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     public string LogDirText => LogService.LogDir;
     public string AppVersion => AppServices.AppVersion;
 
-    public Services.UpdateService? UpdateService { get; set; }
+    public UpdateViewModel? Update { get; set; }
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private bool _autoCheckUpdates = true;
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private string _updateStatusText = "";
@@ -108,13 +110,13 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     [CommunityToolkit.Mvvm.Input.RelayCommand]
     private async Task CheckUpdatesAsync()
     {
-        if (UpdateService is null) return;
+        if (Update is not { } update) return;
         UpdateStatusText = "检查中…";
-        var result = await UpdateService.CheckUpdateDetailedAsync();
+        var result = await update.CheckManuallyAsync();
         UpdateStatusText = result.Status switch
         {
             UpdateCheckStatus.UpdateAvailable => $"新版本 v{result.Info!.Version} 可用" +
-                (result.Info.IsPortableAssetOnly ? "（请从 GitHub 下载）" : "（可在主界面横幅升级）"),
+                (result.Info.IsPortableAssetOnly ? "（请从 GitHub 下载）" : "（点击左上角 NEW 徽章升级）"),
             UpdateCheckStatus.UpToDate => "已是最新版本",
             _ => $"检查失败：{result.FailureReason}",
         };

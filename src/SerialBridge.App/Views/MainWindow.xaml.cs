@@ -37,6 +37,7 @@ public partial class MainWindow : FluentWindow
     {
         InitializeComponent();
         DataContext = _viewModel;
+        PageSettings.BindUpdate(_viewModel.Update);
 
         Loaded += (_, _) => InitializeTray();
         Closing += OnWindowClosing;
