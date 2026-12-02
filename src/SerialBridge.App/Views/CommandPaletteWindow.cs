@@ -13,7 +13,7 @@ using SerialBridge.Core.Models;
 namespace SerialBridge.App.Views;
 
 /// <summary>快捷命令与宏的编辑窗口；发送统一由终端命令栏完成，本窗口只负责维护预设。</summary>
-public sealed class CommandPaletteWindow : Window
+public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
 {
     /// <summary>预设保存成功后触发；监听方（如终端命令栏）刷新显示。</summary>
     internal static event Action? PresetsSaved;
@@ -43,6 +43,8 @@ public sealed class CommandPaletteWindow : Window
         MinWidth = 760;
         MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        SetResourceReference(BackgroundProperty, "ApplicationBackgroundBrush");
+        SetResourceReference(ForegroundProperty, "TextFillColorPrimaryBrush");
 
         // Edit a detached copy; Cancel/close cannot silently mutate global settings.
         var json = JsonSerializer.Serialize(AppServices.Settings.CommandPresets);
@@ -148,9 +150,9 @@ public sealed class CommandPaletteWindow : Window
         var hint = new TextBlock
         {
             Text = "换行 CR = 回车键（串口控制台标准）；Hex 格式换行固定为 None；单步 ≤4096 字节、≤100 步；延时 0–60000ms，为与下一步的间隔，最后一步不生效。",
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0),
-            Foreground = Brushes.DimGray
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0)
         };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         Grid.SetRow(hint, 3);
         right.Children.Add(hint);
 
