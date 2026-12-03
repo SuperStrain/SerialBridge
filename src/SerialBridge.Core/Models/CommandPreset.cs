@@ -18,6 +18,8 @@ public sealed class CommandPreset : System.ComponentModel.INotifyPropertyChanged
             PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Name)));
         }
     }
+    /// <summary>Whether to show this preset in the terminal command bar.</summary>
+    public bool ShowInCommandBar { get; set; } = true;
     public List<CommandStep> Steps { get; set; } = new() { new() };
 }
 
