@@ -21,6 +21,10 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
     private readonly ObservableCollection<CommandPreset> _presets;
     private readonly ListBox _list = new() { MinWidth = 170, DisplayMemberPath = "Name" };
     private readonly TextBox _name = new() { MinWidth = 200 };
+    private readonly CheckBox _showInCommandBar = new()
+    {
+        Content = "在终端快捷栏中显示", Margin = new Thickness(0, 8, 0, 0), IsEnabled = false
+    };
     private readonly DataGrid _steps = new()
     {
         AutoGenerateColumns = false, CanUserAddRows = false,
@@ -54,7 +58,11 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
         _list.ItemsSource = _presets;
         _list.SelectionChanged += (_, _) => SelectPreset();
         if (_presets.Count > 0) _list.SelectedIndex = 0;
-        else _message.Text = "点击「新增」创建第一个预设。";
+        else
+        {
+            SelectPreset();
+            _message.Text = "点击「新增」创建第一个预设。";
+        }
 
         // Ctrl+S 保存并关闭
         KeyDown += (_, e) =>
@@ -79,7 +87,7 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
         var root = new DockPanel { Margin = new Thickness(14) };
         Content = root;
 
-        // 底部：状态消息 + 保存按钮（保存成功后自动关闭窗口）
+        // 底部：状态消息 + 取消 / 保存按钮（保存成功后自动关闭窗口）
         var footer = new Grid { Margin = new Thickness(0, 10, 0, 0) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -93,8 +101,17 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
             ToolTip = "保存全部预设并关闭窗口（Ctrl+S）"
         };
         saveButton.Click += (_, _) => Save();
-        Grid.SetColumn(saveButton, 1);
-        footer.Children.Add(saveButton);
+        var footerActions = new StackPanel { Orientation = Orientation.Horizontal };
+        var cancelButton = new Button
+        {
+            Content = "取消", MinWidth = 76, IsCancel = true,
+            Padding = new Thickness(18, 6, 18, 6),
+            ToolTip = "放弃未保存的修改并关闭窗口"
+        };
+        footerActions.Children.Add(cancelButton);
+        footerActions.Children.Add(saveButton);
+        Grid.SetColumn(footerActions, 1);
+        footer.Children.Add(footerActions);
         DockPanel.SetDock(footer, Dock.Bottom);
         root.Children.Add(footer);
 
@@ -127,6 +144,12 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
         var namePanel = new StackPanel();
         namePanel.Children.Add(new TextBlock { Text = "名称", Margin = new Thickness(0, 0, 0, 4) });
         namePanel.Children.Add(_name);
+        namePanel.Children.Add(_showInCommandBar);
+        _showInCommandBar.SetBinding(ToggleButton.IsCheckedProperty,
+            new Binding(nameof(CommandPreset.ShowInCommandBar))
+            {
+                Mode = BindingMode.TwoWay, UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
+            });
         _name.TextChanged += (_, _) =>
         {
             if (_list.SelectedItem is CommandPreset p)
@@ -295,6 +318,8 @@ public sealed class CommandPaletteWindow : Wpf.Ui.Controls.FluentWindow
         var preset = _list.SelectedItem as CommandPreset;
         _name.IsEnabled = preset is not null;
         _name.Text = preset?.Name ?? "";
+        _showInCommandBar.DataContext = preset;
+        _showInCommandBar.IsEnabled = preset is not null;
         _steps.ItemsSource = preset?.Steps;
     }
 

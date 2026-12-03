@@ -27,6 +27,7 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
     private static readonly SolidColorBrush CommandBarMuted = FrozenBrush("#9399B2");
     private static readonly SolidColorBrush CommandBarError = FrozenBrush("#F38BA8");
     private const string EmptyCommandBarHint = "暂无快捷命令，点击「编辑」创建";
+    private const string HiddenCommandBarHint = "快捷命令均已隐藏，点击「编辑」设置";
 
     private readonly TerminalViewModel _viewModel;
     private readonly ITerminalSession _session;
@@ -286,13 +287,15 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         if (CommandBarHost.Visibility != Visibility.Visible || _lifetime.IsClosing) return;
         CommandBarButtons.Children.Clear();
         var presets = AppServices.Settings.CommandPresets;
-        if (presets.Count == 0)
+        var visiblePresets = presets.Where(p => p.ShowInCommandBar).ToList();
+        if (visiblePresets.Count == 0)
         {
-            SetCommandBarStatus(EmptyCommandBarHint);
+            if (_commandBarCancellation is null)
+                SetCommandBarStatus(presets.Count == 0 ? EmptyCommandBarHint : HiddenCommandBarHint);
             return;
         }
-        if (CommandBarStatus.Text == EmptyCommandBarHint) SetCommandBarStatus("");
-        foreach (var preset in presets)
+        if (CommandBarStatus.Text is EmptyCommandBarHint or HiddenCommandBarHint) SetCommandBarStatus("");
+        foreach (var preset in visiblePresets)
         {
             var title = new TextBlock
             {
