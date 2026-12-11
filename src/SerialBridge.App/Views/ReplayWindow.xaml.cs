@@ -117,21 +117,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         if (Windows.TryGetValue(mappingId, out var window)) window.Close();
     }
 
-    // ---------- 诊断（内部） ----------
-
-    public string DiagnoseDocumentText()
-    {
-        var sb = new StringBuilder();
-        foreach (var block in LogBox.Document.Blocks)
-            if (block is System.Windows.Documents.Paragraph paragraph)
-                foreach (var inline in paragraph.Inlines)
-                    if (inline is System.Windows.Documents.Run run)
-                        sb.Append(run.Text);
-        return sb.ToString();
-    }
-
-    public string DiagnoseStatusText() => StatusText.Text;
-
     // ---------- 初始化与生命周期 ----------
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -306,13 +291,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private (List<ReplayQuery.Line> Lines, bool HasMoreBefore, bool HasMoreAfter) LoadWindowCore(
         long anchor, CancellationToken ct)
     {
-        var rawBack = ReplayQuery.ReadLastLines(_mapping, anchor, BackPageLines + 1, ct);
+        var rawBack = ReplayQuery.ReadLastLines(_mapping, anchor, BackPageLines + 2, ct,
+            filter: IsDisplayLine).ToList();
         var truncated = rawBack.Count > BackPageLines;
         var back = truncated
             ? rawBack.Skip(rawBack.Count - BackPageLines).ToList()
-            : [.. rawBack];
+            : rawBack;
         var resume = back.Count > 0 ? back[^1].UtcMs : anchor;
-        var forward = ReplayQuery.Read(_mapping, resume, _last, ct)
+        var forward = DisplayLines(ReplayQuery.Read(_mapping, resume, _last, ct))
             .Skip(back.Count > 0 ? 1 : 0)
             .Take(ForwardPageLines + 1).ToList();
         var hasMoreAfter = forward.Count > ForwardPageLines;
@@ -332,9 +318,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         try
         {
             var raw = await Task.Run(() =>
-                ReplayQuery.ReadLastLines(_mapping, _lines[0].UtcMs, BackPageLines, cts.Token), cts.Token);
+                ReplayQuery.ReadLastLines(_mapping, _lines[0].UtcMs, BackPageLines + 1, cts.Token,
+                    filter: IsDisplayLine).ToList(),
+                cts.Token);
             if (cts.IsCancellationRequested || raw.Count == 0) return;
-            _hasMoreBefore = raw.Count == BackPageLines;
+            _hasMoreBefore = raw.Count > BackPageLines;
+            if (_hasMoreBefore) raw.RemoveAt(raw.Count - 1);
             _lines.InsertRange(0, raw);
             TrimBuffer();
             RenderLog();
@@ -355,7 +344,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         try
         {
             var last = _lines[^1].UtcMs;
-            var raw = await Task.Run(() => ReplayQuery.Read(_mapping, last, _last, cts.Token)
+            var raw = await Task.Run(() => DisplayLines(ReplayQuery.Read(_mapping, last, _last, cts.Token))
                 .Skip(1).Take(BackPageLines + 1).ToList(), cts.Token);
             if (cts.IsCancellationRequested) return;
             if (raw.Count == 0) { _hasMoreAfter = false; return; }
@@ -455,6 +444,24 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             ? _lines[index].Text
             : AnsiTextRenderer.Strip(_lines[index].Text);
 
+    /// <summary>显示行过滤：文本格式下剥离转义序列与残余控制字符后没有任何
+    /// 可见字符的行不进入正文。设备的进度刷新/清屏等控制片段保留会形成
+    /// 大片“只有时间戳的空行”，看起来像日志丢失。原始数据与导出、API 不受影响。</summary>
+    private bool IsDisplayLine(ReplayQuery.Line line)
+    {
+        if (_mapping.Config.DataLog.Format == DataLogFormat.Hex) return true;
+        var text = AnsiTextRenderer.Strip(line.Text);
+        foreach (var c in text)
+            if (c >= ' ' && c != '\u007f' && !char.IsWhiteSpace(c)) return true;
+        return false;
+    }
+
+    private IEnumerable<ReplayQuery.Line> DisplayLines(IEnumerable<ReplayQuery.Line> source)
+    {
+        foreach (var line in source)
+            if (IsDisplayLine(line)) yield return line;
+    }
+
     /// <summary>输出一行的 ANSI 样式段，并把搜索命中区间叠加为背景色。</summary>
     private void AppendAnsiRuns(System.Windows.Documents.InlineCollection inlines, int lineIndex, List<AnsiRun> runs)
     {
@@ -482,9 +489,10 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 var hit = spans.FirstOrDefault(x => x.Start <= a && x.End >= b);
                 var run2 = new System.Windows.Documents.Run(text)
                 {
+                    // 显式终端默认前景：主题的隐式文本色在深底上不可见，不能依赖继承
                     Foreground = run.Foreground is { } fg
                         ? ForegroundBrush(fg, run.Dim)
-                        : null,
+                        : AnsiTextRenderer.DefaultForegroundBrush,
                     Background = hit != default
                         ? BrushFromHex(hit.IsCurrent ? "#FFB86C" : "#FFF3A3")
                         : run.Background is { } bg ? BrushFromHex(bg) : null,
@@ -557,7 +565,11 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         for (int i = 1; i <= text.Length; i++)
         {
             if (i < text.Length && searchLevel[i] == searchLevel[runStart] && ruleIdx[i] == ruleIdx[runStart]) continue;
-            inlines.Add(new System.Windows.Documents.Run(text[runStart..i]) { Background = BackgroundFor(runStart) });
+            inlines.Add(new System.Windows.Documents.Run(text[runStart..i])
+            {
+                Foreground = AnsiTextRenderer.DefaultForegroundBrush,
+                Background = BackgroundFor(runStart),
+            });
             runStart = i;
         }
     }

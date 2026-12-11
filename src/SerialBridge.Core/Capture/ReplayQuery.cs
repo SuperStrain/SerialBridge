@@ -104,7 +104,7 @@ public static class ReplayQuery
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>
     /// 查询窗口从 1 分钟起成倍回扩，直到凑满行数或到达有效历史起点。
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Func<Line, bool>? filter = null)
     {
         var floor = Cutoff(mapping);
         if (count <= 0 || anchor <= floor) return [];
@@ -113,7 +113,9 @@ public static class ReplayQuery
         while (true)
         {
             var start = Math.Max(floor, anchor - span);
-            lines = Read(mapping, start, anchor - 1, ct).ToList();
+            IEnumerable<Line> enumerable = Read(mapping, start, anchor - 1, ct);
+            if (filter is not null) enumerable = enumerable.Where(filter);
+            lines = enumerable.ToList();
             if (lines.Count >= count || start <= floor) break;
             span = span > long.MaxValue / 4 ? long.MaxValue : span * 4;
         }

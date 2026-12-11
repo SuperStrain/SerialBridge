@@ -32,6 +32,17 @@ public static class AnsiTextRenderer
     /// <summary>xterm.js 终端前景/背景（index.html theme）。</summary>
     public const string DefaultForeground = "#DCD7CF";
 
+    public static readonly System.Windows.Media.SolidColorBrush DefaultForegroundBrush =
+        CreateFrozen(DefaultForeground);
+
+    private static System.Windows.Media.SolidColorBrush CreateFrozen(string hex)
+    {
+        var brush = new System.Windows.Media.SolidColorBrush(
+            (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex));
+        brush.Freeze();
+        return brush;
+    }
+
     /// <summary>把整段缓冲的行渲染为带样式的段；SGR 状态跨行延续。</summary>
     public static List<List<AnsiRun>> Render(IReadOnlyList<ReplayQuery.Line> lines)
     {
