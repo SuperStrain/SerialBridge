@@ -9,12 +9,12 @@ namespace SerialBridge.Core.Capture;
 public static class ReplayQuery
 {
     static ReplayQuery() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-    public sealed record Range(long? Earliest, long? Latest, long Bytes);
+    /// <summary>Earliest/Latest 为当前存活数据的边界；Evicted 表示已有早期日志
+    /// 因容量到达被淘汰（Earliest 之下曾有过数据）。</summary>
+    public sealed record Range(long? Earliest, long? Latest, long Bytes, bool Evicted);
     public sealed record Line(long UtcMs, string Text);
     /// <summary>[Start, End) 之间无任何记录的缺失区间（毫秒）。</summary>
     public sealed record Gap(long StartUtcMs, long EndUtcMs);
-    public static long Cutoff(MappingRuntime mapping) =>
-        DateTimeOffset.UtcNow.AddSeconds(-mapping.Config.DataLog.RetentionSeconds).ToUnixTimeMilliseconds();
 
     // Owned stores only open for stopped mappings, so running recovery here is
     // race-free: it re-indexes a pending file left by a crash so history stays
@@ -37,7 +37,7 @@ public static class ReplayQuery
         if (!owned) return store;
         try
         {
-            store.Prune(Cutoff(mapping), (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024);
+            store.Prune((long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024);   // 仅容量淘汰
         }
         catch (Exception) { /* 清理失败不影响查询 */ }
         return store;
@@ -46,14 +46,13 @@ public static class ReplayQuery
     public static Range GetRange(MappingRuntime mapping)
     {
         var store = OpenWithPrune(mapping, out var owned);
-        if (store is null) return new(null, null, 0);
+        if (store is null) return new(null, null, 0, false);
         try
         {
-            var cutoff = Cutoff(mapping);
-            var segments = store.GetSegments(cutoff, long.MaxValue);
-            if (segments.Count == 0) return new(null, null, 0);
-            var first = store.Read(cutoff, segments[0].LastUtcMs).FirstOrDefault();
-            return new(first?.UtcMs, segments.Max(s => s.LastUtcMs), segments.Sum(s => s.SizeBytes));
+            var segments = store.GetSegments(long.MinValue, long.MaxValue);
+            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted);
+            return new(segments.Min(s => s.FirstUtcMs), segments.Max(s => s.LastUtcMs),
+                segments.Sum(s => s.SizeBytes), store.HasEvicted);
         }
         finally { if (owned) store.Dispose(); }
     }
@@ -61,7 +60,6 @@ public static class ReplayQuery
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
         CancellationToken ct = default)
     {
-        start = Math.Max(start, Cutoff(mapping));
         if (end < start) yield break;
         var store = Open(mapping, out var owned);
         if (store is null) yield break;
@@ -106,17 +104,18 @@ public static class ReplayQuery
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,
         CancellationToken ct = default, Func<Line, bool>? filter = null)
     {
-        var floor = Cutoff(mapping);
-        if (count <= 0 || anchor <= floor) return [];
+        if (count <= 0) return [];
         long span = 60_000;
         List<Line> lines = [];
+        long previousStart = long.MinValue;
         while (true)
         {
-            var start = Math.Max(floor, anchor - span);
+            var start = anchor - span;
             IEnumerable<Line> enumerable = Read(mapping, start, anchor - 1, ct);
             if (filter is not null) enumerable = enumerable.Where(filter);
             lines = enumerable.ToList();
-            if (lines.Count >= count || start <= floor) break;
+            if (lines.Count >= count || start == previousStart) break;   // 回扩到头仍未凑满
+            previousStart = start;
             span = span > long.MaxValue / 4 ? long.MaxValue : span * 4;
         }
         return lines.Count <= count ? lines : lines.GetRange(lines.Count - count, count);
@@ -133,9 +132,6 @@ public static class ReplayQuery
         if (store is null) return result;
         try
         {
-            var floor = Cutoff(mapping);
-            if (end <= floor) return result;
-            start = Math.Max(start, floor);
             var span = end - start;
             store.Scan(start, end, (utc, length) =>
             {

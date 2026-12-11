@@ -251,9 +251,9 @@ public sealed class ReplaySegmentStore : IDisposable
         }
     }
 
-    // Whole-segment reclamation; callers must also filter reads at the exact
-    // retention cutoff. Physical reclamation can lag by one segment.
-    public void Prune(long cutoffUtcMs, long maxBytes)
+    /// <summary>按容量淘汰：从最旧分段开始删除，直到总字节量不超过 maxBytes。
+    /// 无时间限制——数据只因容量到达而被淘汰。</summary>
+    public void Prune(long maxBytes)
     {
         if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         lock (_gate)
@@ -264,14 +264,18 @@ public sealed class ReplaySegmentStore : IDisposable
             var total = segments.Sum(s => s.SizeBytes);
             foreach (var segment in segments)
             {
-                if (segment.LastUtcMs >= cutoffUtcMs && total <= maxBytes) continue;
+                if (total <= maxBytes) break;
                 try { File.Delete(FilePath(segment.Id, ".seg")); }
                 catch (IOException) { continue; }   // 外部占用：保留，下轮再试
                 _index.Remove(segment.Id);
                 total -= segment.SizeBytes;
+                HasEvicted = true;
             }
         }
     }
+
+    /// <summary>是否发生过容量淘汰（供状态栏/API 提示最早的日志已被移除）。</summary>
+    public bool HasEvicted { get; private set; }
 
     public void Dispose()
     {

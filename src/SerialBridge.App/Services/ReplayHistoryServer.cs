@@ -115,7 +115,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 earliest_utc_ms = r.Earliest,
                 latest_utc_ms = r.Latest,
                 size_bytes = r.Bytes,
-                retention_seconds = mapping.Config.DataLog.RetentionSeconds,
+                evicted = r.Evicted,
+                evicted_note = r.Evicted ? "早期日志已按存储容量淘汰" : "",
                 capacity_bytes = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
                 recording = mapping.Capture?.State == CaptureState.Recording,
                 dropped_blocks = mapping.Capture?.DroppedBlocks ?? 0,
@@ -200,7 +201,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             next_offset = more ? (long?)skip + lines.Count : null,
             truncated = more,
             truncated_note = more ? "结果被截断（达到分页/输出上限或查询超时），可用 offset 续读" : "",
-            effective_start = Math.Max(start, ReplayQuery.Cutoff(mapping)),
+            effective_start = start,
             end,
         });
     }

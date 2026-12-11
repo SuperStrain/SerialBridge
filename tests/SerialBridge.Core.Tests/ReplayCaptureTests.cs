@@ -26,7 +26,6 @@ public sealed class ReplayCaptureTests : IDisposable
         Directory = dir,
         MappingName = "回溯采集",
         Replay = true,
-        RetentionSeconds = 365 * 86400,
         MaxStorageBytes = maxStorageBytes,
         MinFreeDiskBytes = minFreeDiskBytes,
         QueueCapacity = 64,
@@ -39,7 +38,7 @@ public sealed class ReplayCaptureTests : IDisposable
         var runtimeConfig = new MappingConfig
         {
             Name = "回溯采集", PortName = "COM99", ListenIp = "127.0.0.1", ListenPort = 29790,
-            DataLog = new DataLogConfig { Enabled = true, Directory = _dir, RetentionSeconds = 365 * 86400 },
+            DataLog = new DataLogConfig { Enabled = true, Directory = _dir },
         };
         var seedDir = runtimeConfig.DataLog.ReplayDirectory(runtimeConfig.Id);
         var options = ReplayOptions(seedDir);

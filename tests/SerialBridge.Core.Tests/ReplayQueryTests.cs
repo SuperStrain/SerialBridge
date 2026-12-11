@@ -33,7 +33,6 @@ public sealed class ReplayQueryTests : IDisposable
             {
                 Enabled = true,
                 Directory = _dir,
-                RetentionSeconds = 365 * 86400,   // 测试中不因保留期过滤
                 MaxStorageMB = 64,
             },
         };
@@ -116,18 +115,20 @@ public sealed class ReplayQueryTests : IDisposable
     }
 
     [Fact]
-    public async Task Read_RespectsRetentionCutoff()
+    public async Task Read_NoTimeLimit_OldDataRemainsQueryable()
     {
+        // 无时间限制：几天前的数据依然可查（只会因容量淘汰消失）
         using (var store = Seed())
         {
-            store.Append(Base - 10 * 60_000, 0, "stale"u8.ToArray());   // 超出保留期
-            store.Append(Base, 0, "fresh"u8.ToArray());
+            store.Append(Base - 10 * 24 * 3600_000, 0, "days-ago\n"u8.ToArray());
+            store.Append(Base, 0, "now\n"u8.ToArray());
             store.Dispose();
         }
-        await using var runtime = Runtime(d => d.RetentionSeconds = 60);
+        await using var runtime = Runtime();
         var lines = ReplayQuery.Read(runtime, 0, long.MaxValue).ToList();
-        Assert.Single(lines);
-        Assert.Equal("fresh", lines[0].Text);
+        Assert.Equal(2, lines.Count);
+        Assert.Equal("days-ago", lines[0].Text);
+        Assert.Equal("now", lines[1].Text);
     }
 
     [Fact]

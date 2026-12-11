@@ -142,7 +142,6 @@ public sealed class ConfigStore
             m.DataLog ??= new DataLogConfig();
             m.DataLog.RetentionDays = Math.Clamp(m.DataLog.RetentionDays, 7, 365);
             m.DataLog.MaxFileMB = Math.Clamp(m.DataLog.MaxFileMB, 10, 500);
-            m.DataLog.RetentionSeconds = Math.Clamp(m.DataLog.RetentionSeconds, 1, 365 * 86400);
             m.DataLog.MaxStorageMB = Math.Clamp(m.DataLog.MaxStorageMB, 64, 102400);
             if (!usedPorts.Add(m.ListenPort))
                 m.ListenPort = FindFreePort(usedPorts); // 防止配置里端口重复导致启动互斥

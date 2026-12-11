@@ -103,7 +103,7 @@ public sealed class ReplayStoreTests : IDisposable
     }
 
     [Fact]
-    public void Prune_ByCutoffAndCapacity_RemovesOldestFirst()
+    public void Prune_ByCapacity_RemovesOldestFirst()
     {
         // 40B 载荷 → 每条记录 53B > 分段上限 64B 的一半，每段仅容纳一条记录
         var big = new byte[40];
@@ -114,19 +114,33 @@ public sealed class ReplayStoreTests : IDisposable
         store.Append(10_000, 0, big);
         store.Append(20_000, 0, big);
         Assert.Equal(4, store.Read(0, long.MaxValue).Count());
+        Assert.False(store.HasEvicted);
 
-        // 截止 5000：前两个分段（LastUtcMs < 5000）被淘汰
-        store.Prune(5000, maxBytes: long.MaxValue);
+        // 容量只容两个分段 → 最早的（1000/2000）按时间顺序淘汰
+        store.Prune(maxBytes: 128);
         var remaining = store.Read(0, long.MaxValue).ToList();
         Assert.Equal(2, remaining.Count);
         Assert.Equal(10_000, remaining[0].UtcMs);
         Assert.Equal(20_000, remaining[1].UtcMs);
+        Assert.True(store.HasEvicted);   // 淘汰标记可供状态栏/API 提示
 
-        // 容量淘汰：容量只容一个分段 → 最早的（10000）先淘汰
-        store.Prune(0, maxBytes: 64);
+        // 容量只容一个分段 → 继续淘汰最早的（10000）
+        store.Prune(maxBytes: 64);
         remaining = store.Read(0, long.MaxValue).ToList();
         Assert.Single(remaining);
         Assert.Equal(20_000, remaining[0].UtcMs);
+    }
+
+    [Fact]
+    public void Prune_WithinCapacity_KeepsEverything()
+    {
+        // 无时间限制：容量未超限时任何数据都不会被淘汰
+        using var store = new ReplaySegmentStore(_dir, segmentBytes: 64);
+        store.Append(1000, 0, Payload1);
+        store.Append(2000, 0, Payload2);
+        store.Prune(maxBytes: long.MaxValue);
+        Assert.Equal(2, store.Read(0, long.MaxValue).Count());
+        Assert.False(store.HasEvicted);
     }
 
     [Fact]

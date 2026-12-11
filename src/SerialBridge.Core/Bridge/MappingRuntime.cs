@@ -139,7 +139,6 @@ public sealed class MappingRuntime : IAsyncDisposable
                 {
                     Directory = Config.DataLog.ReplayDirectory(Config.Id),
                     Replay = true,
-                    RetentionSeconds = Config.DataLog.RetentionSeconds,
                     MaxStorageBytes = (long)Config.DataLog.MaxStorageMB * 1024 * 1024,
                     MappingName = Config.Name,
                     Format = Config.DataLog.Format,

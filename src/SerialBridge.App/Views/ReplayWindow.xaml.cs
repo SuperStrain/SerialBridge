@@ -17,8 +17,10 @@ namespace SerialBridge.App.Views;
 
 /// <summary>
 /// 日志回溯窗口：只读历史查看，沿用串口终端的深色视觉与 Consolas 字体。
-/// 时间轴（默认隐藏，工具栏开关）定位/缩放/密度/异常标记，正文连续分页加载。
+/// 正文连续分页加载 + 搜索/导出/异常规则高亮；导航只通过手动操作
+/// （快速回溯、精确时间、跳转最早/最新、滚动条翻页）。
 /// 打开时定位到最早的有效日志；视图只随手动操作移动，绝不自动滚动。
+/// 日志无时间限制，仅按存储容量淘汰最旧数据（状态栏有淘汰提示）。
 /// 回溯不向设备发送任何数据，也不占用实时串口连接名额。
 /// </summary>
 public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
@@ -35,10 +37,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private readonly DispatcherTimer _refreshTimer;
     private DateTime _nextGapsRefresh = DateTime.MinValue;
 
-    // 有效历史范围与当前时间轴视图
+    // 有效历史范围与快速回溯视图（搜索范围“当前视图”用）
     private long _first, _last;
     private long _viewStart, _viewEnd;
+    private long _anchorTime;                        // 当前正文锚点时间
     private IReadOnlyList<ReplayQuery.Gap> _gaps = [];
+    private bool _evicted;                           // 早期日志已按容量淘汰
 
     // 正文缓冲与翻页状态
     private List<ReplayQuery.Line> _lines = [];
@@ -50,11 +54,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // 后台任务取消
     private CancellationTokenSource? _loadCts;
-    private CancellationTokenSource? _viewCts;      // 密度 + 异常标记扫描
     private CancellationTokenSource? _searchCountCts;
     private CancellationTokenSource? _exportCts;
     private bool _exporting;
-    private int _scanViewHash;                      // 进行中扫描的视图指纹
 
     // 搜索状态
     private SearchScope _searchScope = SearchScope.AllHistory;
@@ -70,7 +72,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private ScrollViewer? _logScroll;
     private bool _renderQueued;
     private readonly DispatcherTimer _searchDebounce;   // 搜索输入防抖
-    private readonly DispatcherTimer _sliderDebounce;   // 拖动时间轴防抖
 
     public ReplayWindow(MappingRuntime mapping)
     {
@@ -89,12 +90,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         {
             _searchDebounce.Stop();
             await RestartSearchAsync();
-        };
-        _sliderDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _sliderDebounce.Tick += async (_, _) =>
-        {
-            _sliderDebounce.Stop();
-            await JumpToTimeAsync(PositionTime());
         };
     }
 
@@ -132,10 +127,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         Windows.Remove(_mapping.Config.Id);
         _refreshTimer.Stop();
         _searchDebounce.Stop();
-        _sliderDebounce.Stop();
         ReplayRulesWindow.RulesChanged -= OnRulesChanged;
         _loadCts?.Cancel();
-        _viewCts?.Cancel();
         _searchCountCts?.Cancel();
         _exportCts?.Cancel();
     }
@@ -171,7 +164,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             {
                 if (_lines.Count > 0 || _first > 0)
                 {
-                    _lines = []; _first = _last = 0; _viewStart = _viewEnd = 0;
+                    _lines = []; _first = _last = 0; _anchorTime = 0;
                     RenderLog();
                 }
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
@@ -180,6 +173,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             }
             _last = range.Latest.Value;
             if (_first == 0 || range.Earliest.Value < _first) _first = range.Earliest.Value;
+            _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
             if (_viewEnd == 0)
             {
@@ -194,11 +188,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 {
                     _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
                     _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
-                    _scanViewHash = 0;   // 缺失区间变化时重绘时间轴
                 }
-                if (_last - _first <= 2 * 3600_000L) await DrawViewAsync();
-                // 大范围（>2h）视图不做周期重扫：只在打开、缩放或规则变化时扫描。
-                // 刷新只更新状态，不移动正文视图。
+                // 刷新只更新状态，不移动正文视图
             }
             UpdateCaptureStatus();
         }
@@ -212,7 +203,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             var range = await Task.Run(() => ReplayQuery.GetRange(_mapping));
             if (range.Earliest is null || range.Latest is null)
             {
-                _lines = []; _first = _last = 0; _viewStart = _viewEnd = 0;
+                _lines = []; _first = _last = 0; _anchorTime = 0;
                 RenderLog();
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
                 StorageText.Text = "";
@@ -220,6 +211,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             }
             _first = range.Earliest.Value;
             _last = range.Latest.Value;
+            _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
             _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
             _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
@@ -243,7 +235,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             };
         var range = _first > 0 && _last > 0
             ? $"可回溯 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):HH:mm:ss}" +
-              (_gaps.Count > 0 ? $"（缺失 {_gaps.Count} 段）" : "")
+              (_gaps.Count > 0 ? $"（缺失 {_gaps.Count} 段）" : "") +
+              (_evicted ? "（早期日志已按容量淘汰）" : "")
             : "";
         StatusText.Text = $"{state}   {range}";
     }
@@ -255,7 +248,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async Task JumpToTimeAsync(long time, long? selectTime = null)
     {
-        SetSliderPosition(time);
+        _anchorTime = Math.Clamp(time, _first, _last);
         _loadCts?.Cancel();
         var cts = new CancellationTokenSource();
         _loadCts = cts;
@@ -378,7 +371,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private void OnLogScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         if (_lines.Count == 0 || _exporting || _logScroll is null) return;
-        SyncSliderToFirstVisibleLine();
         if (_logScroll.VerticalOffset <= 1 && _hasMoreBefore)
             _ = PageUpAsync();
         else if (_logScroll.VerticalOffset + _logScroll.ViewportHeight >= _logScroll.ExtentHeight - 1
@@ -386,13 +378,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         {
             _ = PageDownAsync();
         }
-    }
-
-    private void SyncSliderToFirstVisibleLine()
-    {
-        if (_viewEnd <= _viewStart || _lines.Count == 0) return;
-        var idx = (int)Math.Clamp(_logScroll!.VerticalOffset / LineHeightPx, 0, _lines.Count - 1);
-        SetSliderPosition(_lines[idx].UtcMs);
     }
 
     // ---------- 渲染 ----------
@@ -600,39 +585,17 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnRulesChanged()
     {
-        // 规则修改后：重建匹配器，重绘正文高亮并后台重扫时间轴标记
+        // 规则修改后：重建匹配器并重绘正文高亮
         _rulesFingerprint = "";
         RenderLog();
-        await DrawViewAsync(force: true);
     }
 
-    // ---------- 时间轴 ----------
+    // ---------- 手动导航 ----------
 
     private void SetView(long start, long end)
     {
         _viewStart = start;
         _viewEnd = Math.Max(end, start + 1);
-        _ = DrawViewAsync();
-    }
-
-    private long PositionTime() =>
-        _viewStart + (long)((_viewEnd - _viewStart) * TimelineSlider.Value / 10000);
-
-    private void SetSliderPosition(long time)
-    {
-        TimelineSlider.ValueChanged -= OnSliderValueChanged;
-        var span = _viewEnd - _viewStart;
-        TimelineSlider.Value = span <= 0 ? 0 : Math.Clamp((time - _viewStart) * 10000.0 / span, 0, 10000);
-        TimelineSlider.ValueChanged += OnSliderValueChanged;
-    }
-
-    private void OnSliderValueChanged(object sender, System.Windows.RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (!IsLoaded || _viewEnd <= _viewStart || _exporting) return;
-        HoverTimeText.Text = ToLocal(PositionTime()).ToString("yyyy-MM-dd HH:mm:ss.fff");
-        // 拖动过程只更新悬停时间，停顿后一次加载，避免拖动期间反复全窗扫描
-        _sliderDebounce.Stop();
-        _sliderDebounce.Start();
     }
 
     private async void OnQuickRangeClick(object sender, RoutedEventArgs e)
@@ -649,9 +612,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private async void OnZoomAllClick(object sender, RoutedEventArgs e)
     {
         if (_first <= 0) return;
-        var keep = PositionTime();
         SetView(_first, _last);
-        await JumpToTimeAsync(Math.Clamp(keep, _first, _last));
+        await JumpToTimeAsync(Math.Clamp(_anchorTime == 0 ? _first : _anchorTime, _first, _last));
+    }
+
+    private async void OnJumpOldestClick(object sender, RoutedEventArgs e)
+    {
+        if (_first <= 0) return;
+        await JumpToTimeAsync(_first);
     }
 
     private async void OnJumpLatestClick(object sender, RoutedEventArgs e)
@@ -694,147 +662,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var target = new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local))
             .ToUnixTimeMilliseconds();
         await JumpToTimeAsync(Math.Clamp(target, _first, _last));
-    }
-
-    // ---------- 密度 / 缺失 / 异常标记 ----------
-
-    /// <summary>重绘当前视图的密度柱、缺失区间与异常标记（后台扫描，视图变化时取消旧任务）。</summary>
-    private async Task DrawViewAsync(bool force = false)
-    {
-        if (_viewEnd <= _viewStart || DensityCanvas.ActualWidth <= 0) return;
-        // 30 秒量化：跟随模式下避免每 2 秒重启同一视图的大范围扫描
-        var from = _viewStart / 30_000 * 30_000;
-        var to = (_viewEnd + 29_999) / 30_000 * 30_000;
-        var hash = HashCode.Combine(from, to, _rulesFingerprint);
-        if (!force && hash == _scanViewHash) return;
-        _scanViewHash = hash;
-        _viewCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _viewCts = cts;
-        EnsureMatcher();
-        try
-        {
-            var width = (int)Math.Max(50, DensityCanvas.ActualWidth);
-            var densityTask = Task.Run(() => ReplayQuery.CountBytes(_mapping, from, to, width / 3, cts.Token), cts.Token);
-            var markerTask = Task.Run(() => ScanMarkers(from, to, width / 4, cts.Token), cts.Token);
-            var density = await densityTask.ConfigureAwait(true);
-            var markers = await markerTask.ConfigureAwait(true);
-            if (cts.IsCancellationRequested) return;
-            DrawDensityCanvas(density, markers, from, to);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { StatusText.Text = "时间轴绘制失败：" + ex.Message; }
-        finally { if (ReferenceEquals(_viewCts, cts)) _viewCts = null; cts.Dispose(); }
-    }
-
-    /// <summary>扫描视图范围内的异常规则命中，按时间桶聚合（每桶记录前 64 处命中时间供点击逐处定位）。</summary>
-    private (long Time, string Color, int Count, List<long> Hits)[] ScanMarkers(
-        long from, long to, int buckets, CancellationToken ct)
-    {
-        if (_matcher is null) return [];
-        var result = new (long, string, int, List<long>)[buckets];
-        var span = to - from;
-        foreach (var line in ReplayQuery.Read(_mapping, from, to, ct))
-        {
-            var bucket = Math.Clamp((int)((line.UtcMs - from) * buckets / Math.Max(1, span)), 0, buckets - 1);
-            var rule = _matcher.FirstMatch(line.Text);
-            if (rule is null) continue;
-            ref var slot = ref result[bucket];
-            if (slot.Item3 == 0)
-                slot = (line.UtcMs, rule.Color, 1, [line.UtcMs]);
-            else
-            {
-                slot.Item3++;
-                if (slot.Item4.Count < 64) slot.Item4.Add(line.UtcMs);
-            }
-        }
-        return result;
-    }
-
-    private void DrawDensityCanvas(
-        long[] density, (long Time, string Color, int Count, List<long> Hits)[] markers, long from, long to)
-    {
-        DensityCanvas.Children.Clear();
-        double w = DensityCanvas.ActualWidth;
-        double h = DensityCanvas.ActualHeight;
-        if (w <= 0 || to <= from) return;
-
-        // 缺失区间：红色横带（无输出与断开/停机/记录故障在状态栏与提示中说明）
-        foreach (var gap in _gaps)
-        {
-            if (gap.EndUtcMs <= from || gap.StartUtcMs >= to) continue;
-            var x1 = Math.Max(0, (gap.StartUtcMs - from) * w / (to - from));
-            var x2 = Math.Min(w, (gap.EndUtcMs - from) * w / (to - from));
-            if (x2 - x1 < 1) continue;
-            var gapBar = new System.Windows.Shapes.Rectangle
-            {
-                Width = x2 - x1, Height = 5,
-                Fill = BrushFromHex("#94707870"),
-                ToolTip = $"缺失区间 {ToLocal(gap.StartUtcMs):HH:mm:ss} ~ {ToLocal(gap.EndUtcMs):HH:mm:ss}\n（串口无输出、断开、停机或记录中断）",
-            };
-            Canvas.SetLeft(gapBar, x1); Canvas.SetTop(gapBar, 0);
-            DensityCanvas.Children.Add(gapBar);
-        }
-
-        // 密度柱
-        long max = Math.Max(1, density.Max());
-        double barW = w / density.Length;
-        for (int i = 0; i < density.Length; i++)
-        {
-            if (density[i] <= 0) continue;
-            var bucketSeconds = Math.Max(1, (to - from) / density.Length / 1000);
-            var bar = new System.Windows.Shapes.Rectangle
-            {
-                Width = Math.Max(1, barW - 1),
-                Height = Math.Max(2, (h - 14) * density[i] / max),
-                Fill = BrushFromHex("#89B4FA"),
-                ToolTip = $"{ToLocal(from + (to - from) * i / density.Length):HH:mm:ss} 起 {bucketSeconds} 秒内 {MappingViewModel.FormatBytes(density[i])}",
-            };
-            Canvas.SetLeft(bar, i * barW);
-            Canvas.SetBottom(bar, 0);
-            DensityCanvas.Children.Add(bar);
-        }
-
-        // 异常标记（聚合到时间桶，点击在桶内逐处定位）
-        double markW = w / Math.Max(1, markers.Length);
-        for (int i = 0; i < markers.Length; i++)
-        {
-            var (firstTime, color, count, hits) = markers[i];
-            if (count == 0) continue;
-            int bucket = i;
-            var tick = new System.Windows.Shapes.Rectangle
-            {
-                Width = Math.Max(2, markW - 1), Height = 6,
-                Fill = BrushFromHex(color),
-                ToolTip = $"{count} 处异常命中（点击定位）\n首次 {ToLocal(firstTime):yyyy-MM-dd HH:mm:ss.fff}",
-            };
-            tick.MouseLeftButtonDown += async (_, _) =>
-            {
-                var jump = hits.Count > 0 ? hits[0] : firstTime;
-                await JumpToTimeAsync(jump, selectTime: jump);
-            };
-            Canvas.SetLeft(tick, i * markW);
-            Canvas.SetTop(tick, 6);
-            DensityCanvas.Children.Add(tick);
-        }
-    }
-
-    private void OnDensityMouseMove(object sender, MouseEventArgs e)
-    {
-        if (_viewEnd <= _viewStart || DensityCanvas.ActualWidth <= 0) return;
-        var pos = e.GetPosition(DensityCanvas);
-        var time = _viewStart + (long)(pos.X / DensityCanvas.ActualWidth * (_viewEnd - _viewStart));
-        HoverTimeText.Text = ToLocal(time).ToString("yyyy-MM-dd HH:mm:ss.fff");
-    }
-
-    private void OnDensityMouseLeave(object sender, MouseEventArgs e) => HoverTimeText.Text = "";
-
-    private async void OnDensityClick(object sender, MouseButtonEventArgs e)
-    {
-        if (_viewEnd <= _viewStart || DensityCanvas.ActualWidth <= 0) return;
-        var pos = e.GetPosition(DensityCanvas);
-        var time = _viewStart + (long)(pos.X / DensityCanvas.ActualWidth * (_viewEnd - _viewStart));
-        await JumpToTimeAsync(time);
     }
 
     // ---------- 搜索 ----------
@@ -1080,7 +907,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             ? _searchMatches[_searchCurrent] : (-1, 0, 0);
         _searchPosTime = line.UtcMs;
         _searchPosStart = current.Start;
-        SetSliderPosition(line.UtcMs);   // 时间轴联动
         if (target < VisibleLineCount() / 3 || target > _lines.Count - VisibleLineCount() / 3)
             await JumpToTimeAsync(line.UtcMs, selectTime: line.UtcMs);
         else

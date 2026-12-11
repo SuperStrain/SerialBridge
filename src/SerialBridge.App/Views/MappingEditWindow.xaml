@@ -190,10 +190,6 @@
                             <ColumnDefinition Width="12" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="保留时长（时 : 分 : 秒）" Style="{StaticResource FieldLabelStyle}" />
-                            <StackPanel Orientation="Horizontal"><ui:TextBox Width="60" Text="{Binding DataLogHoursText}" /><ui:TextBox Width="45" Text="{Binding DataLogMinutesText}" /><ui:TextBox Width="45" Text="{Binding DataLogSecondsText}" /></StackPanel>
-                        </StackPanel>
                         <StackPanel Grid.Column="2">
                             <TextBlock Text="存储容量上限（MB）" Style="{StaticResource FieldLabelStyle}" />
                             <ui:TextBox Text="{Binding DataLogMaxFileMBText, UpdateSourceTrigger=PropertyChanged}" />
@@ -201,7 +197,7 @@
                     </Grid>
                     <TextBlock FontSize="11.5" Margin="0,10,0,0" TextWrapping="Wrap"
                                Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                               Text="文本模式记录设备输出（含用户输入的回显，与 Xshell 日志一致），UTF-8 原样保存零损失；HEX 模式双向记录带时间戳方向标记。日志按时间与容量自动清理。" />
+                               Text="文本模式记录设备输出（含用户输入的回显，与 Xshell 日志一致），UTF-8 原样保存零损失；HEX 模式双向记录带时间戳方向标记。日志无时间限制，仅按存储容量自动淘汰最旧数据。" />
                 </StackPanel>
 
                 <Separator Margin="0,18,0,4" Background="{DynamicResource ControlStrokeColorDefaultBrush}" />

@@ -46,10 +46,7 @@ public partial class MappingEditViewModel : ObservableObject
     [ObservableProperty] private string _dataLogDirectory = "";
     [ObservableProperty] private int _dataLogFormatIndex;       // 0=文本 1=HEX
     [ObservableProperty] private int _dataLogEncodingIndex;     // 0=UTF-8 1=GBK（仅文本模式）
-    [ObservableProperty] private string _dataLogHoursText = "24";
-    [ObservableProperty] private string _dataLogMinutesText = "0";
-    [ObservableProperty] private string _dataLogSecondsText = "0";
-    [ObservableProperty] private string _dataLogMaxFileMBText = "2048";
+    [ObservableProperty] private string _dataLogMaxFileMBText = "8192";
     [ObservableProperty] private bool _autoReconnect = true;
     [ObservableProperty] private string _reconnectSecondsText = "3";
     [ObservableProperty] private bool _autoStart;
@@ -89,9 +86,6 @@ public partial class MappingEditViewModel : ObservableObject
             _dataLogDirectory = c.DataLog.Directory;
             _dataLogFormatIndex = c.DataLog.Format == DataLogFormat.Hex ? 1 : 0;
             _dataLogEncodingIndex = c.DataLog.TextEncoding == DataLogTextEncoding.Gbk ? 1 : 0;
-            _dataLogHoursText = (c.DataLog.RetentionSeconds / 3600).ToString();
-            _dataLogMinutesText = (c.DataLog.RetentionSeconds / 60 % 60).ToString();
-            _dataLogSecondsText = (c.DataLog.RetentionSeconds % 60).ToString();
             _dataLogMaxFileMBText = c.DataLog.MaxStorageMB.ToString();
             OnPropertyChanged(nameof(Name));
         }
@@ -154,12 +148,6 @@ public partial class MappingEditViewModel : ObservableObject
             return Fail("多客户端模式的最大连接数应在 2 – 64 之间。");
         if (!double.TryParse(ReconnectSecondsText, out var secs) || secs < 0.5 || secs > 60)
             return Fail("自动重连间隔应在 0.5 – 60 秒之间。");
-        if (!int.TryParse(DataLogHoursText, out var hours) || hours is < 0 or > 8760 ||
-            !int.TryParse(DataLogMinutesText, out var minutes) || minutes is < 0 or > 59 ||
-            !int.TryParse(DataLogSecondsText, out var seconds) || seconds is < 0 or > 59)
-            return Fail("保留时长无效。");
-        int retention = hours * 3600 + minutes * 60 + seconds;
-        if (retention is < 1 or > 31536000) return Fail("保留时长必须在 1 秒至 365 天之间。");
         if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 64 or > 102400)
             return Fail("容量上限应在 64 – 102400 MB 之间。");
 
@@ -185,7 +173,6 @@ public partial class MappingEditViewModel : ObservableObject
                 Directory = DataLogDirectory,
                 Format = DataLogFormatIndex == 1 ? DataLogFormat.Hex : DataLogFormat.Text,
                 TextEncoding = DataLogEncodingIndex == 1 ? DataLogTextEncoding.Gbk : DataLogTextEncoding.Utf8,
-                RetentionSeconds = retention,
                 MaxStorageMB = maxFile,
             },
         };

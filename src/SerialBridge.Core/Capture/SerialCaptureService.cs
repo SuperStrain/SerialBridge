@@ -24,8 +24,7 @@ public sealed class SerialCaptureOptions
     public DataLogTextEncoding TextEncoding { get; init; } = DataLogTextEncoding.Utf8;
     public int RetentionDays { get; init; } = 30;
     public bool Replay { get; init; }
-    public int RetentionSeconds { get; init; } = 86400;
-    public long MaxStorageBytes { get; init; } = 2L * 1024 * 1024 * 1024;
+    public long MaxStorageBytes { get; init; } = 8L * 1024 * 1024 * 1024;
     public long MaxFileBytes { get; init; } = 50L * 1024 * 1024;
     public long MinFreeDiskBytes { get; init; } = 500L * 1024 * 1024;
     public int QueueCapacity { get; init; } = 2048;
@@ -204,7 +203,7 @@ public sealed class SerialCaptureService : IDisposable
                         _replay.FlushBuffer();
                         if (DateTime.UtcNow >= _nextPrune)
                         {
-                            _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(), _opt.MaxStorageBytes);
+                            _replay.Prune(_opt.MaxStorageBytes);   // 仅按容量淘汰最旧分段
                             _nextPrune = DateTime.UtcNow.AddSeconds(5);
                         }
                     }
@@ -241,8 +240,7 @@ public sealed class SerialCaptureService : IDisposable
                 // 仍不足才暂停并告警，空间恢复后自动继续。
                 try
                 {
-                    _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(),
-                        Math.Max(0, _opt.MaxStorageBytes / 2));
+                    _replay.Prune(Math.Max(0, _opt.MaxStorageBytes / 2));   // 淘汰到一半容量腾出空间
                     _nextPrune = DateTime.UtcNow.AddSeconds(5);
                 }
                 catch (Exception ex) { LogX.Warn($"磁盘不足清理失败：{ex.Message}"); }
