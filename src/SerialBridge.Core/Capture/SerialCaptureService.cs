@@ -232,13 +232,16 @@ public sealed class SerialCaptureService : IDisposable
     {
         if (_opt.Replay)
         {
+            // 先确保存储就绪：磁盘已不足（如重启后磁盘被占满）时仍能
+            // 通过淘汰旧数据腾出空间，而不是空转暂停。
+            _replay ??= new ReplaySegmentStore(_opt.Directory);
             if (!DiskHasSpace())
             {
                 // 磁盘保护：先按保留策略淘汰旧数据腾出空间，释放后继续记录，
                 // 仍不足才暂停并告警，空间恢复后自动继续。
                 try
                 {
-                    _replay?.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(),
+                    _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(),
                         Math.Max(0, _opt.MaxStorageBytes / 2));
                     _nextPrune = DateTime.UtcNow.AddSeconds(5);
                 }
@@ -250,7 +253,6 @@ public sealed class SerialCaptureService : IDisposable
                     return;
                 }
             }
-            _replay ??= new ReplaySegmentStore(_opt.Directory);
             _replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),
                 e.Direction == DataDirection.SerialToNet ? (byte)0 : (byte)1, e.Data);
             return;
