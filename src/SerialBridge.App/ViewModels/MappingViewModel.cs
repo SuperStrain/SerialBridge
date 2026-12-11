@@ -189,17 +189,7 @@ public partial class MappingViewModel : ObservableObject
     private void OpenTerminal() => TerminalWindow.OpenFor(Runtime);
 
     [RelayCommand]
-    private void OpenCaptureFolder()
-    {
-        var dir = Runtime.Capture?.CurrentFile is { } f ? Path.GetDirectoryName(f) : Config.DataLog.Directory;
-        if (string.IsNullOrWhiteSpace(dir) || !System.IO.Directory.Exists(dir))
-        {
-            MessageBox.Show("日志目录不存在或尚未产生日志。", "串口日志",
-                MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir) { UseShellExecute = true });
-    }
+    private void OpenCaptureFolder() => ReplayWindow.OpenFor(Runtime);
 
     [RelayCommand]
     private void Edit() => MainViewModel.RequestEdit?.Invoke(this);

@@ -143,23 +143,22 @@
                 </StackPanel>
 
                 <Separator Margin="0,18,0,4" Background="{DynamicResource ControlStrokeColorDefaultBrush}" />
-                <TextBlock Text="串口日志" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,10"
+                <TextBlock Text="日志回溯" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,10"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
 
                 <CheckBox IsChecked="{Binding DataLogEnabled}"
-                          Content="启用串口日志（自动落盘保存全部通信数据）" />
+                          Content="启用日志回溯" />
                 <StackPanel Margin="24,10,0,0" IsEnabled="{Binding DataLogEnabled}">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="{Binding DataLogDirectory, TargetNullValue='（尚未选择存储目录）'}"
+                        <TextBlock Grid.Column="0" Text="{Binding DataLogDirectory, TargetNullValue='（自动分配）'}"
                                    FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                    ToolTip="{Binding DataLogDirectory}" />
-                        <ui:Button Grid.Column="1" Content="选择目录" Margin="10,0,0,0"
-                                   Command="{Binding PickDataLogDirectoryCommand}" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal"><ui:Button Content="选择目录" Margin="10,0,0,0" Command="{Binding PickDataLogDirectoryCommand}" /><ui:Button Content="默认" Margin="5,0,0,0" Command="{Binding ResetDataLogDirectoryCommand}" /></StackPanel>
                     </Grid>
 
                     <Grid Margin="0,12,0,0">
@@ -180,7 +179,7 @@
                             <ComboBox SelectedIndex="{Binding DataLogEncodingIndex}"
                                       IsEnabled="{Binding DataLogFormatIndex, Converter={StaticResource ZeroIndexToBool}}">
                                 <ComboBoxItem Content="UTF-8（默认，字节原样保存）" />
-                                <ComboBoxItem Content="GBK（老设备，自动转 UTF-8 存储）" />
+                                <ComboBoxItem Content="GBK（老设备）" />
                             </ComboBox>
                         </StackPanel>
                     </Grid>
@@ -192,17 +191,17 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
-                            <TextBlock Text="日志保留天数" Style="{StaticResource FieldLabelStyle}" />
-                            <ui:TextBox Text="{Binding DataLogRetentionDaysText, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="保留时长（时 : 分 : 秒）" Style="{StaticResource FieldLabelStyle}" />
+                            <StackPanel Orientation="Horizontal"><ui:TextBox Width="60" Text="{Binding DataLogHoursText}" /><ui:TextBox Width="45" Text="{Binding DataLogMinutesText}" /><ui:TextBox Width="45" Text="{Binding DataLogSecondsText}" /></StackPanel>
                         </StackPanel>
                         <StackPanel Grid.Column="2">
-                            <TextBlock Text="单文件上限（MB）" Style="{StaticResource FieldLabelStyle}" />
+                            <TextBlock Text="存储容量上限（MB）" Style="{StaticResource FieldLabelStyle}" />
                             <ui:TextBox Text="{Binding DataLogMaxFileMBText, UpdateSourceTrigger=PropertyChanged}" />
                         </StackPanel>
                     </Grid>
                     <TextBlock FontSize="11.5" Margin="0,10,0,0" TextWrapping="Wrap"
                                Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                               Text="文本模式记录设备输出（含用户输入的回显，与 Xshell 日志一致），UTF-8 原样保存零损失；HEX 模式双向记录带时间戳方向标记。日志按天与单文件上限自动轮转，过期自动清理。" />
+                               Text="文本模式记录设备输出（含用户输入的回显，与 Xshell 日志一致），UTF-8 原样保存零损失；HEX 模式双向记录带时间戳方向标记。日志按时间与容量自动清理。" />
                 </StackPanel>
 
                 <Separator Margin="0,18,0,4" Background="{DynamicResource ControlStrokeColorDefaultBrush}" />
