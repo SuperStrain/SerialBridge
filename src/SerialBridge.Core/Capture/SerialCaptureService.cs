@@ -23,6 +23,9 @@ public sealed class SerialCaptureOptions
     public DataLogFormat Format { get; init; } = DataLogFormat.Text;
     public DataLogTextEncoding TextEncoding { get; init; } = DataLogTextEncoding.Utf8;
     public int RetentionDays { get; init; } = 30;
+    public bool Replay { get; init; }
+    public int RetentionSeconds { get; init; } = 86400;
+    public long MaxStorageBytes { get; init; } = 2L * 1024 * 1024 * 1024;
     public long MaxFileBytes { get; init; } = 50L * 1024 * 1024;
     public long MinFreeDiskBytes { get; init; } = 500L * 1024 * 1024;
     public int QueueCapacity { get; init; } = 2048;
@@ -47,6 +50,9 @@ public sealed class SerialCaptureService : IDisposable
     private readonly Channel<CaptureEntry> _queue;
     private readonly CancellationTokenSource _cts = new();
     private Task? _writerTask;
+    private ReplaySegmentStore? _replay;
+    private DateTime _nextPrune;
+    public ReplaySegmentStore? ReplayStore => _replay;
     private StreamWriter? _writer;
     private string? _currentFile;
     private long _currentFileSize;
@@ -181,7 +187,7 @@ public sealed class SerialCaptureService : IDisposable
                         {
                             await WriteEntryAsync(e, ct);
                         }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                         {
                             CountDropped(e.Data.Length);
                             HandleWriteFault(ex);
@@ -192,8 +198,13 @@ public sealed class SerialCaptureService : IDisposable
                 try
                 {
                     if (_writer is not null) await _writer.FlushAsync(CancellationToken.None);
+                    if (_replay is not null && DateTime.UtcNow >= _nextPrune)
+                    {
+                        _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(), _opt.MaxStorageBytes);
+                        _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                    }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                 {
                     HandleWriteFault(ex);
                 }
@@ -208,11 +219,25 @@ public sealed class SerialCaptureService : IDisposable
         finally
         {
             CloseWriter();
+            try { _replay?.Dispose(); } catch (Exception ex) { LogX.Warn("回溯日志关闭失败：" + ex.Message); }
         }
     }
 
     private async Task WriteEntryAsync(CaptureEntry e, CancellationToken ct)
     {
+        if (_opt.Replay)
+        {
+            if (!DiskHasSpace())
+            {
+                SetState(CaptureState.DiskShortage, "磁盘空间不足");
+                CountDropped(e.Data.Length);
+                return;
+            }
+            _replay ??= new ReplaySegmentStore(_opt.Directory);
+            _replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),
+                e.Direction == DataDirection.SerialToNet ? (byte)0 : (byte)1, e.Data);
+            return;
+        }
         EnsureWriter(e.Time);
 
         if (_writer is null) { CountDropped(e.Data.Length); return; }

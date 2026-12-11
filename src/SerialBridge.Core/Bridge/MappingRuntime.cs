@@ -133,11 +133,14 @@ public sealed class MappingRuntime : IAsyncDisposable
             var token = _writerCts.Token;
             _serialWriterTask = Task.Run(() => SerialWriterLoopAsync(queue, token));
 
-            if (Config.DataLog.Enabled && !string.IsNullOrWhiteSpace(Config.DataLog.Directory))
+            if (Config.DataLog.Enabled)
             {
                 var capture = new SerialCaptureService(new SerialCaptureOptions
                 {
-                    Directory = Config.DataLog.Directory,
+                    Directory = Config.DataLog.ReplayDirectory(Config.Id),
+                    Replay = true,
+                    RetentionSeconds = Config.DataLog.RetentionSeconds,
+                    MaxStorageBytes = (long)Config.DataLog.MaxStorageMB * 1024 * 1024,
                     MappingName = Config.Name,
                     Format = Config.DataLog.Format,
                     TextEncoding = Config.DataLog.TextEncoding,
