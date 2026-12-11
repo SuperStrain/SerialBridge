@@ -1,0 +1,90 @@
+using System.IO;
+using Microsoft.Data.Sqlite;
+
+namespace SerialBridge.Core.Capture;
+
+/// <summary>Index for immutable replay segments. Payload files are managed separately.</summary>
+public sealed class ReplaySegmentIndex
+{
+    private readonly string _connectionString;
+    public ReplaySegmentIndex(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(directory, "index.db"),
+            Pooling = false,
+            DefaultTimeout = 5
+        }.ToString();
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS ReplaySegments (
+                Id TEXT PRIMARY KEY,
+                FirstUtcMs INTEGER NOT NULL,
+                LastUtcMs INTEGER NOT NULL,
+                SizeBytes INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IX_ReplaySegments_Time
+                ON ReplaySegments(FirstUtcMs, LastUtcMs);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private SqliteConnection Open()
+    {
+        var db = new SqliteConnection(_connectionString);
+        db.Open();
+        return db;
+    }
+
+    public sealed record Segment(Guid Id, long FirstUtcMs, long LastUtcMs, long SizeBytes);
+
+    public void Upsert(Segment segment)
+    {
+        if (segment.Id == Guid.Empty || segment.FirstUtcMs > segment.LastUtcMs || segment.SizeBytes < 0)
+            throw new ArgumentException("Invalid replay segment", nameof(segment));
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO ReplaySegments(Id, FirstUtcMs, LastUtcMs, SizeBytes)
+            VALUES($id, $first, $last, $size)
+            ON CONFLICT(Id) DO UPDATE SET FirstUtcMs=excluded.FirstUtcMs,
+                LastUtcMs=excluded.LastUtcMs, SizeBytes=excluded.SizeBytes;
+            """;
+        cmd.Parameters.AddWithValue("$id", segment.Id.ToString("N"));
+        cmd.Parameters.AddWithValue("$first", segment.FirstUtcMs);
+        cmd.Parameters.AddWithValue("$last", segment.LastUtcMs);
+        cmd.Parameters.AddWithValue("$size", segment.SizeBytes);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<Segment> Find(long startUtcMs, long endUtcMs)
+    {
+        if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT Id, FirstUtcMs, LastUtcMs, SizeBytes FROM ReplaySegments
+            WHERE FirstUtcMs <= $end AND LastUtcMs >= $start
+            ORDER BY FirstUtcMs, Id;
+            """;
+        cmd.Parameters.AddWithValue("$start", startUtcMs);
+        cmd.Parameters.AddWithValue("$end", endUtcMs);
+        using var reader = cmd.ExecuteReader();
+        var result = new List<Segment>();
+        while (reader.Read())
+            result.Add(new Segment(Guid.ParseExact(reader.GetString(0), "N"),
+                reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)));
+        return result;
+    }
+
+    public void Remove(Guid id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM ReplaySegments WHERE Id=$id;";
+        cmd.Parameters.AddWithValue("$id", id.ToString("N"));
+        cmd.ExecuteNonQuery();
+    }
+}
