@@ -26,7 +26,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private const int ForwardPageLines = 600;   // 初始向后加载行数
     private const int MaxBufferLines = 1200;    // 正文缓冲上限（防大日志占满内存）
     private const int MaxSearchPages = 2000;    // 单次“下一处”最多向下翻页数
-    private const double LineHeightPx = 18;     // 与 FlowDocument LineHeight 保持一致
+    private const double LineHeightPx = 19;     // 与 FlowDocument LineHeight 保持一致
 
     private static readonly Dictionary<Guid, ReplayWindow> Windows = new();
 
@@ -407,6 +407,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _renderQueued = false;
         EnsureMatcher();
         var stamp = StampCheck.IsChecked == true;
+        var isHex = _mapping.Config.DataLog.Format == DataLogFormat.Hex;
+        // 文本格式按 ANSI 序列渲染（与 xterm.js 实时终端同色板）；HEX 行为纯文本
+        var rendered = isHex ? null : AnsiTextRenderer.Render(_lines);
         var doc = new System.Windows.Documents.FlowDocument
         {
             PagePadding = new Thickness(0),
@@ -421,10 +424,77 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (stamp)
                 inlines.Add(new System.Windows.Documents.Run(
                     $"[{ToLocal(line.UtcMs):yyyy-MM-dd HH:mm:ss.fff}] ") { Foreground = BrushFromHex("#6C7086") });
-            AppendHighlightedText(inlines, i, line.Text);
+            if (rendered is not null)
+                AppendAnsiRuns(inlines, i, rendered[i]);
+            else
+                AppendHighlightedText(inlines, i, line.Text);
         }
         doc.Blocks.Add(paragraph);
         LogBox.Document = doc;
+    }
+
+    /// <summary>搜索命中与规则高亮统一在“剥离转义后的显示文本”上计算，
+    /// 保证高亮区间与渲染字符对齐。</summary>
+    private string DisplayText(int index) =>
+        _mapping.Config.DataLog.Format == DataLogFormat.Hex
+            ? _lines[index].Text
+            : AnsiTextRenderer.Strip(_lines[index].Text);
+
+    /// <summary>输出一行的 ANSI 样式段，并把搜索命中区间叠加为背景色。</summary>
+    private void AppendAnsiRuns(System.Windows.Documents.InlineCollection inlines, int lineIndex, List<AnsiRun> runs)
+    {
+        (int Line, int Start, int Length) current = _searchCurrent >= 0 && _searchCurrent < _searchMatches.Count
+            ? _searchMatches[_searchCurrent] : (-1, 0, 0);
+        var spans = _searchMatches.Where(m => m.Line == lineIndex)
+            .Select(m => (m.Start, End: m.Start + m.Length, IsCurrent: (m.Line, m.Start, m.Length) == current))
+            .ToList();
+        int offset = 0;
+        foreach (var run in runs)
+        {
+            int runStart = offset, runEnd = offset + run.Text.Length;
+            var cuts = new SortedSet<int> { runStart, runEnd };
+            foreach (var (start, end, _) in spans)
+            {
+                if (start > runStart && start < runEnd) cuts.Add(start);
+                if (end > runStart && end < runEnd) cuts.Add(end);
+            }
+            var ordered = cuts.ToList();
+            for (int k = 0; k < ordered.Count - 1; k++)
+            {
+                int a = ordered[k], b = ordered[k + 1];
+                if (b <= a) continue;
+                var text = run.Text[(a - runStart)..(b - runStart)];
+                var hit = spans.FirstOrDefault(x => x.Start <= a && x.End >= b);
+                var run2 = new System.Windows.Documents.Run(text)
+                {
+                    Foreground = run.Foreground is { } fg
+                        ? ForegroundBrush(fg, run.Dim)
+                        : null,
+                    Background = hit != default
+                        ? BrushFromHex(hit.IsCurrent ? "#FFB86C" : "#FFF3A3")
+                        : run.Background is { } bg ? BrushFromHex(bg) : null,
+                    FontWeight = run.Bold ? System.Windows.FontWeights.Bold : FontWeights.Normal,
+                };
+                if (run.Underline)
+                    run2.TextDecorations = System.Windows.TextDecorations.Underline;
+                inlines.Add(run2);
+            }
+            offset = runEnd;
+        }
+    }
+
+    private static readonly Dictionary<string, SolidColorBrush> ForegroundCache = new();
+
+    /// <summary>前景色（含暗淡透明度），与终端主题前景一致。</summary>
+    private static SolidColorBrush ForegroundBrush(string hex, bool dim)
+    {
+        var key = dim ? hex + ":dim" : hex;
+        if (ForegroundCache.TryGetValue(key, out var cached)) return cached;
+        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        if (dim) brush.Opacity = 0.55;
+        brush.Freeze();
+        ForegroundCache[key] = brush;
+        return brush;
     }
 
     /// <summary>按异常规则与搜索命中把一行拆成带背景色的 Run 序列。
@@ -439,7 +509,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var searchLevel = new byte[text.Length];
         if (_matcher is not null)
         {
-            foreach (var (start, end, rule) in _matcher.Matches(text))
+            var display = _mapping.Config.DataLog.Format == DataLogFormat.Hex
+                ? text : AnsiTextRenderer.Strip(text);
+            foreach (var (start, end, rule) in _matcher.Matches(display))
             {
                 var idx = ruleColors.FindIndex(c => c == rule.Color);
                 if (idx < 0)
@@ -863,11 +935,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         {
             var (start, end) = SearchBounds();
             var predicate = _searchPredicate;
+            var isHex = _mapping.Config.DataLog.Format == DataLogFormat.Hex;
             var total = await Task.Run(() =>
             {
                 int count = 0;
                 foreach (var line in ReplayQuery.Read(_mapping, start, end, cts.Token))
-                    if (predicate(line.Text)) count++;
+                    if (predicate(isHex ? line.Text : AnsiTextRenderer.Strip(line.Text))) count++;
                 return count;
             }, cts.Token);
             if (cts.IsCancellationRequested) return;
@@ -1011,14 +1084,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         UpdateSearchCountText();
     }
 
-    /// <summary>在缓冲行上重新计算搜索命中区间（渲染用精确区间）。</summary>
+    /// <summary>在缓冲行上重新计算搜索命中区间（渲染用精确区间；按显示文本坐标）。</summary>
     private void RecomputeSearchMatches()
     {
         _searchMatches.Clear();
         if (_searchPredicate is null) return;
         for (int i = 0; i < _lines.Count; i++)
         {
-            var text = _lines[i].Text;
+            var text = DisplayText(i);
             if (!_searchPredicate(text)) continue;
             foreach (var (start, length) in MatchSpans(text))
                 _searchMatches.Add((i, start, length));

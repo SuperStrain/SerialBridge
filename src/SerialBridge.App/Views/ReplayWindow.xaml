@@ -180,15 +180,15 @@
             <RichTextBox x:Name="LogBox" IsReadOnly="True" IsInactiveSelectionHighlightEnabled="True"
                          AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
                          HorizontalScrollBarVisibility="Auto" BorderThickness="0"
-                         Background="#1E1E2E" Foreground="#CDD6F4"
-                         FontFamily="Consolas" FontSize="13"
+                         Background="#1E1E2E" Foreground="#DCD7CF"
+                         FontFamily="Consolas" FontSize="14"
                          Padding="8,6,8,6"
-                         SelectionBrush="#F5C2E7" SelectionOpacity="0.4">
+                         SelectionBrush="#494D64" SelectionOpacity="0.6">
                 <RichTextBox.Resources>
                     <Style TargetType="FlowDocument">
                         <Setter Property="FontFamily" Value="Consolas" />
-                        <Setter Property="FontSize" Value="13" />
-                        <Setter Property="LineHeight" Value="18" />
+                        <Setter Property="FontSize" Value="14" />
+                        <Setter Property="LineHeight" Value="19" />
                         <Setter Property="PagePadding" Value="0" />
                     </Style>
                 </RichTextBox.Resources>
