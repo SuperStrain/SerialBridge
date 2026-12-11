@@ -27,6 +27,7 @@ public static class AppServices
     private static readonly object _shutdownGate = new();
     private static Task? _shutdownTask;
     private static LanDiscoverySwitch? _discoverySwitch;
+    private static ReplayHistoryServer? _historyServer;
 
     public static AppSettings Settings { get; private set; } = new();
     public static ConfigStore ConfigStore { get; private set; } = new();
@@ -69,6 +70,14 @@ public static class AppServices
             try { Discovery.Start(); }
             catch (Exception ex) { LogX.Error("局域网发现服务启动失败：" + ex.Message, ex); }
         }
+        if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken))
+            Settings.General.ReplayApiToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        try
+        {
+            _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken);
+            _historyServer.Start();
+        }
+        catch (Exception ex) { LogX.Warn("历史日志服务启动失败：" + ex.Message); }
         _initialized = true;
 
         StartupHelper.SetLaunchOnStartup(Settings.General.LaunchOnStartup);
@@ -196,6 +205,7 @@ public static class AppServices
                 SaveSettings,
                 async () =>
                 {
+                    if (_historyServer is not null) await _historyServer.DisposeAsync();
                     if (_discoverySwitch is not null) await _discoverySwitch.StopForShutdownAsync();
                     if (Discovery is not null) await Discovery.DisposeAsync();
                 },

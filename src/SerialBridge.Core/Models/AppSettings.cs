@@ -25,6 +25,8 @@ public sealed class GeneralSettings
 
     /// <summary>Explicit opt-in for LAN discovery responses; defaults to false.</summary>
     public bool AllowLanDiscovery { get; set; }
+    public int ReplayApiPort { get; set; } = 8765;
+    public string ReplayApiToken { get; set; } = "";
     public string ReplayKeywords { get; set; } = "ERROR,WARN,Kernel panic,failed,OOM,Segmentation fault";
 }
 
