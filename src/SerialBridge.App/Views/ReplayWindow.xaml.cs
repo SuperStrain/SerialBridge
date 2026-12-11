@@ -17,7 +17,8 @@ namespace SerialBridge.App.Views;
 
 /// <summary>
 /// 日志回溯窗口：只读历史查看，沿用串口终端的深色视觉与 Consolas 字体。
-/// 时间轴定位/缩放/密度/异常标记，正文连续分页加载与跟随最新。
+/// 时间轴（默认隐藏，工具栏开关）定位/缩放/密度/异常标记，正文连续分页加载。
+/// 打开时定位到最早的有效日志；视图只随手动操作移动，绝不自动滚动。
 /// 回溯不向设备发送任何数据，也不占用实时串口连接名额。
 /// </summary>
 public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
@@ -42,7 +43,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     // 正文缓冲与翻页状态
     private List<ReplayQuery.Line> _lines = [];
     private bool _hasMoreBefore, _hasMoreAfter;
-    private bool _follow;
 
     // 异常规则匹配器（规则集指纹变化时重建并重扫）
     private ReplayRuleMatcher? _matcher;
@@ -124,7 +124,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _logScroll = LogBox.Template?.FindName("PART_ContentHost", LogBox) as ScrollViewer;
         if (_logScroll is not null) _logScroll.ScrollChanged += OnLogScrollChanged;
         _refreshTimer.Start();
-        await RefreshRangeAsync(jumpLatest: true);
+        await RefreshRangeAsync();
     }
 
     private void OnWindowClosed(object? sender, EventArgs e)
@@ -186,7 +186,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
                 _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
                 SetView(_first, _last);
-                await JumpToTimeAsync(_last, follow: true);
+                await JumpToTimeAsync(_first);   // 打开/首次有数据：定位最早的日志
             }
             else
             {
@@ -196,16 +196,16 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                     _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
                     _scanViewHash = 0;   // 缺失区间变化时重绘时间轴
                 }
-                if (_follow) await JumpToTimeAsync(_last, follow: true);
-                else if (_last - _first <= 2 * 3600_000L) await DrawViewAsync();
-                // 大范围（>2h）视图不做周期重扫：只在打开、缩放或规则变化时扫描
+                if (_last - _first <= 2 * 3600_000L) await DrawViewAsync();
+                // 大范围（>2h）视图不做周期重扫：只在打开、缩放或规则变化时扫描。
+                // 刷新只更新状态，不移动正文视图。
             }
             UpdateCaptureStatus();
         }
         catch (Exception ex) { StatusText.Text = "刷新失败：" + ex.Message; }
     }
 
-    private async Task RefreshRangeAsync(bool jumpLatest)
+    private async Task RefreshRangeAsync()
     {
         try
         {
@@ -225,8 +225,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
             UpdateCaptureStatus();
             SetView(_first, _last);
-            await JumpToTimeAsync(jumpLatest ? _last : Math.Clamp(PositionTime(), _first, _last),
-                follow: jumpLatest);
+            await JumpToTimeAsync(_first);   // 打开窗口：显示距离当前时间最远的日志
         }
         catch (Exception ex) { StatusText.Text = "加载失败：" + ex.Message; }
     }
@@ -254,9 +253,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // ---------- 正文加载与分页 ----------
 
-    private async Task JumpToTimeAsync(long time, bool follow = false, long? selectTime = null)
+    private async Task JumpToTimeAsync(long time, long? selectTime = null)
     {
-        SetFollow(follow);
         SetSliderPosition(time);
         _loadCts?.Cancel();
         var cts = new CancellationTokenSource();
@@ -383,10 +381,10 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         SyncSliderToFirstVisibleLine();
         if (_logScroll.VerticalOffset <= 1 && _hasMoreBefore)
             _ = PageUpAsync();
-        else if (_logScroll.VerticalOffset + _logScroll.ViewportHeight >= _logScroll.ExtentHeight - 1)
+        else if (_logScroll.VerticalOffset + _logScroll.ViewportHeight >= _logScroll.ExtentHeight - 1
+            && _hasMoreAfter)
         {
-            if (_hasMoreAfter) _ = PageDownAsync();
-            else SetFollow(true);
+            _ = PageDownAsync();
         }
     }
 
@@ -631,7 +629,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private void OnSliderValueChanged(object sender, System.Windows.RoutedPropertyChangedEventArgs<double> e)
     {
         if (!IsLoaded || _viewEnd <= _viewStart || _exporting) return;
-        SetFollow(false);
         HoverTimeText.Text = ToLocal(PositionTime()).ToString("yyyy-MM-dd HH:mm:ss.fff");
         // 拖动过程只更新悬停时间，停顿后一次加载，避免拖动期间反复全窗扫描
         _sliderDebounce.Stop();
@@ -645,7 +642,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         {
             var span = minutes * 60_000L;
             SetView(Math.Max(_first, _last - span), _last);
-            await JumpToTimeAsync(_last, follow: true);
+            await JumpToTimeAsync(_last);
         }
     }
 
@@ -660,23 +657,10 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private async void OnJumpLatestClick(object sender, RoutedEventArgs e)
     {
         if (_last <= 0) return;
-        await JumpToTimeAsync(_last, follow: true);
+        await JumpToTimeAsync(_last);
     }
 
-    private void SetFollow(bool follow)
-    {
-        if (_follow == follow) { FollowCheck.IsChecked = follow; return; }
-        _follow = follow;
-        FollowCheck.IsChecked = follow;
-    }
 
-    private async void OnFollowChanged(object sender, RoutedEventArgs e)
-    {
-        var follow = FollowCheck.IsChecked == true;
-        if (_follow == follow) return;
-        _follow = follow;
-        if (follow && _last > 0) await JumpToTimeAsync(_last, follow: true);
-    }
 
     private void OnExactTimeGotFocus(object sender, KeyboardFocusChangedEventArgs e)
     {
@@ -709,7 +693,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         }
         var target = new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local))
             .ToUnixTimeMilliseconds();
-        SetFollow(false);
         await JumpToTimeAsync(Math.Clamp(target, _first, _last));
     }
 
@@ -828,7 +811,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             tick.MouseLeftButtonDown += async (_, _) =>
             {
                 var jump = hits.Count > 0 ? hits[0] : firstTime;
-                SetFollow(false);
                 await JumpToTimeAsync(jump, selectTime: jump);
             };
             Canvas.SetLeft(tick, i * markW);
@@ -852,7 +834,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         if (_viewEnd <= _viewStart || DensityCanvas.ActualWidth <= 0) return;
         var pos = e.GetPosition(DensityCanvas);
         var time = _viewStart + (long)(pos.X / DensityCanvas.ActualWidth * (_viewEnd - _viewStart));
-        SetFollow(false);
         await JumpToTimeAsync(time);
     }
 
@@ -1099,7 +1080,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             ? _searchMatches[_searchCurrent] : (-1, 0, 0);
         _searchPosTime = line.UtcMs;
         _searchPosStart = current.Start;
-        SetFollow(false);
         SetSliderPosition(line.UtcMs);   // 时间轴联动
         if (target < VisibleLineCount() / 3 || target > _lines.Count - VisibleLineCount() / 3)
             await JumpToTimeAsync(line.UtcMs, selectTime: line.UtcMs);

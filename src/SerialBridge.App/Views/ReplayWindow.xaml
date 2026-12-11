@@ -164,11 +164,9 @@
                     <Button x:Name="ExportCancelButton" Style="{StaticResource ToolButton}" Content="取消导出"
                             Click="OnExportCancelClick" Visibility="Collapsed" />
                     <CheckBox x:Name="StampCheck" Style="{StaticResource ToolCheck}" Content="显示时间戳"
-                              IsChecked="True" Checked="OnStampChanged" Unchecked="OnStampChanged"
-                              ToolTip="正文行首显示本地时间（默认包含，导出时另有选择）" />
-                    <CheckBox x:Name="FollowCheck" Style="{StaticResource ToolCheck}" Content="跟随最新"
-                              Checked="OnFollowChanged" Unchecked="OnFollowChanged"
-                              ToolTip="自动滚动到最新日志；手动回溯时自动退出跟随" />
+                              Checked="OnStampChanged" Unchecked="OnStampChanged"
+                              ToolTip="正文行首显示本地时间（默认不显示，勾选后显示；导出时另有选择）" />
+
                     <TextBlock x:Name="SearchScopeText" Style="{StaticResource ToolText}" Margin="8,0,0,0"
                                Text="搜索范围：全部有效历史" />
                 </StackPanel>
