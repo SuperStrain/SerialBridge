@@ -61,7 +61,6 @@ public sealed class SerialCaptureService : IDisposable
     private int _lastCleanupDate;
     private bool _lineStart = true;   // 写入位置是否处于行首（用于按行注入时间戳）
     private volatile CaptureState _state = CaptureState.Recording;
-    private string? _stateReason;
     private long _droppedBlocks;
     private long _droppedBytes;
     private readonly Decoder _gbkDecoder = Encoding.GetEncoding("GBK").GetDecoder();
@@ -198,10 +197,16 @@ public sealed class SerialCaptureService : IDisposable
                 try
                 {
                     if (_writer is not null) await _writer.FlushAsync(CancellationToken.None);
-                    if (_replay is not null && DateTime.UtcNow >= _nextPrune)
+                    if (_replay is not null)
                     {
-                        _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(), _opt.MaxStorageBytes);
-                        _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                        // 周期性把 FileStream 缓冲推到操作系统：进程崩溃最多丢
+                        // 一个刷新周期，而不是等待分段封存（最长可达 60 秒）。
+                        _replay.FlushBuffer();
+                        if (DateTime.UtcNow >= _nextPrune)
+                        {
+                            _replay.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(), _opt.MaxStorageBytes);
+                            _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
@@ -229,9 +234,21 @@ public sealed class SerialCaptureService : IDisposable
         {
             if (!DiskHasSpace())
             {
-                SetState(CaptureState.DiskShortage, "磁盘空间不足");
-                CountDropped(e.Data.Length);
-                return;
+                // 磁盘保护：先按保留策略淘汰旧数据腾出空间，释放后继续记录，
+                // 仍不足才暂停并告警，空间恢复后自动继续。
+                try
+                {
+                    _replay?.Prune(DateTimeOffset.UtcNow.AddSeconds(-_opt.RetentionSeconds).ToUnixTimeMilliseconds(),
+                        Math.Max(0, _opt.MaxStorageBytes / 2));
+                    _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                }
+                catch (Exception ex) { LogX.Warn($"磁盘不足清理失败：{ex.Message}"); }
+                if (!DiskHasSpace())
+                {
+                    SetState(CaptureState.DiskShortage, "磁盘空间不足，已清理旧数据仍不足，记录暂停");
+                    CountDropped(e.Data.Length);
+                    return;
+                }
             }
             _replay ??= new ReplaySegmentStore(_opt.Directory);
             _replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),

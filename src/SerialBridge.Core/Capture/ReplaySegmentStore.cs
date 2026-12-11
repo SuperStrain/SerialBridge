@@ -34,17 +34,24 @@ public sealed class ReplaySegmentStore : IDisposable
         Path.Combine(_directory, id.ToString("N") + extension);
 
     // A crash between rename and indexing is recoverable. A partially written
-    // pending file is truncated to its last complete record.
+    // pending file is truncated to its last complete record. Sealed segments
+    // already in the index are trusted without a full re-read so recovery
+    // stays cheap even for multi-gigabyte stores.
     private void Recover()
     {
+        var seen = new HashSet<Guid>();
         foreach (var segment in _index.Find(long.MinValue, long.MaxValue))
+        {
+            seen.Add(segment.Id);
             if (!File.Exists(FilePath(segment.Id, ".seg"))) _index.Remove(segment.Id);
+        }
         foreach (var path in Directory.EnumerateFiles(_directory))
         {
             var ext = Path.GetExtension(path);
             if (ext is not (".pending" or ".seg") ||
                 !Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id))
                 continue;
+            if (ext == ".seg" && seen.Contains(id)) continue;
             long first = long.MaxValue, last = long.MinValue, valid = 0;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
             using (var reader = new BinaryReader(stream))
@@ -76,7 +83,7 @@ public sealed class ReplaySegmentStore : IDisposable
         var time = reader.ReadInt64();
         var direction = reader.ReadByte();
         var length = reader.ReadInt32();
-        if (length <= 0 || length > MaxRecordBytes || stream.Length - stream.Position < length)
+        if (length < 0 || length > MaxRecordBytes || stream.Length - stream.Position < length)
             return false;
         record = new Record(time, direction, reader.ReadBytes(length));
         return true;
@@ -87,11 +94,12 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            while (!data.IsEmpty)
+            // 零字节也是通信事实（如仅收到线路状态），必须原样保留一条记录
+            do
             {
                 int count = Math.Min(data.Length, MaxRecordBytes);
                 if (_stream != null && (_stream.Position + HeaderSize + count > _segmentBytes ||
-                    utcMs - _first >= 60_000)) Seal();
+                    utcMs - _first >= 60_000)) Seal(flushToDisk: true);
                 if (_stream == null)
                 {
                     _id = Guid.NewGuid();
@@ -107,7 +115,7 @@ public sealed class ReplaySegmentStore : IDisposable
                 _first = Math.Min(_first, utcMs);
                 _last = Math.Max(_last, utcMs);
                 data = data[count..];
-            }
+            } while (!data.IsEmpty);
         }
     }
 
@@ -116,15 +124,26 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal();
+            Seal(flushToDisk: true);
         }
     }
 
-    private void Seal()
+    // Periodic durability between seals: push the FileStream buffer to the OS
+    // so a process crash loses at most one flush interval, not a whole segment.
+    public void FlushBuffer()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _stream?.Flush(flushToDisk: false);
+        }
+    }
+
+    private void Seal(bool flushToDisk)
     {
         if (_stream == null) return;
         var size = _stream.Position;
-        try { _stream.Flush(flushToDisk: true); }
+        try { _stream.Flush(flushToDisk); }
         finally
         {
             _writer?.Dispose();
@@ -137,6 +156,9 @@ public sealed class ReplaySegmentStore : IDisposable
 
     // Open read handles under the same lock as pruning. Delete sharing keeps
     // the snapshot readable even if the segment expires during enumeration.
+    // Sealing on the read path uses buffered flush only: queries must not pay
+    // for an fsync every drag of the timeline. Segments deleted externally are
+    // skipped so a query reports less data instead of failing outright.
     public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
@@ -146,11 +168,13 @@ public sealed class ReplaySegmentStore : IDisposable
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                Seal();
+                Seal(flushToDisk: false);
                 foreach (var segment in _index.Find(startUtcMs, endUtcMs))
                 {
                     ct.ThrowIfCancellationRequested();
-                    handles.Add(new FileStream(FilePath(segment.Id, ".seg"), FileMode.Open,
+                    var path = FilePath(segment.Id, ".seg");
+                    if (!File.Exists(path)) continue;
+                    handles.Add(new FileStream(path, FileMode.Open,
                         FileAccess.Read, FileShare.Read | FileShare.Delete));
                 }
             }
@@ -168,12 +192,61 @@ public sealed class ReplaySegmentStore : IDisposable
         finally { foreach (var handle in handles) handle.Dispose(); }
     }
 
+    // Allocation-free scan for statistics (density buckets): visits each
+    // record's timestamp and payload length without materializing the bytes.
+    public void Scan(long startUtcMs, long endUtcMs, Action<long, int> visitor, CancellationToken ct = default)
+    {
+        if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
+        var handles = new List<FileStream>();
+        try
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                Seal(flushToDisk: false);
+                foreach (var segment in _index.Find(startUtcMs, endUtcMs))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var path = FilePath(segment.Id, ".seg");
+                    if (!File.Exists(path)) continue;
+                    handles.Add(new FileStream(path, FileMode.Open,
+                        FileAccess.Read, FileShare.Read | FileShare.Delete));
+                }
+            }
+            var buffer = new byte[MaxRecordBytes];
+            foreach (var handle in handles)
+            {
+                using var reader = new BinaryReader(handle);
+                while (reader.BaseStream.Length - reader.BaseStream.Position >= HeaderSize)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var time = reader.ReadInt64();
+                    reader.ReadByte();                  // direction not needed for volume
+                    var length = reader.ReadInt32();
+                    if (length < 0 || length > MaxRecordBytes ||
+                        reader.BaseStream.Length - reader.BaseStream.Position < length)
+                        break;                          // 尾部损坏：与 TryRead 同步放弃
+                    if (time >= startUtcMs && time <= endUtcMs)
+                    {
+                        if (length > 0) reader.BaseStream.ReadExactly(buffer, 0, length);
+                        visitor(time, length);
+                    }
+                    else
+                    {
+                        reader.BaseStream.Seek(length, SeekOrigin.Current);
+                    }
+                }
+            }
+        }
+        finally { foreach (var handle in handles) handle.Dispose(); }
+    }
+
     public IReadOnlyList<ReplaySegmentIndex.Segment> GetSegments(long startUtcMs, long endUtcMs)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal();
+            Seal(flushToDisk: false);
             return _index.Find(startUtcMs, endUtcMs);
         }
     }
@@ -186,13 +259,14 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal();
+            Seal(flushToDisk: false);
             var segments = _index.Find(long.MinValue, long.MaxValue);
             var total = segments.Sum(s => s.SizeBytes);
             foreach (var segment in segments)
             {
                 if (segment.LastUtcMs >= cutoffUtcMs && total <= maxBytes) continue;
-                File.Delete(FilePath(segment.Id, ".seg"));
+                try { File.Delete(FilePath(segment.Id, ".seg")); }
+                catch (IOException) { continue; }   // 外部占用：保留，下轮再试
                 _index.Remove(segment.Id);
                 total -= segment.SizeBytes;
             }
@@ -204,7 +278,7 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            try { Seal(); }
+            try { Seal(flushToDisk: true); }
             finally { _disposed = true; }
         }
     }

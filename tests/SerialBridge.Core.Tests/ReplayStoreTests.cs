@@ -1,0 +1,172 @@
+using SerialBridge.Core.Capture;
+
+namespace SerialBridge.Core.Tests;
+
+/// <summary>
+/// 回溯分段存储测试：写入回读、崩溃恢复（半截 pending 文件）、
+/// 保留策略清理、容量淘汰与零分配扫描。
+/// </summary>
+public sealed class ReplayStoreTests : IDisposable
+{
+    private readonly string _dir;
+
+    public ReplayStoreTests() => _dir = Path.Combine(Path.GetTempPath(), "sbreplay", Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+    }
+
+    private static readonly byte[] Payload1 = "hello"u8.ToArray();
+    private static readonly byte[] Payload2 = "world!"u8.ToArray();
+
+    private static byte[] Record(long utcMs, byte direction, byte[] data)
+    {
+        var buffer = new byte[13 + data.Length];
+        BitConverter.GetBytes(utcMs).CopyTo(buffer, 0);
+        buffer[8] = direction;
+        BitConverter.GetBytes(data.Length).CopyTo(buffer, 9);
+        data.CopyTo(buffer, 13);
+        return buffer;
+    }
+
+    [Fact]
+    public void AppendRead_AcrossSealedSegments_PreservesOrderAndData()
+    {
+        using var store = new ReplaySegmentStore(_dir, segmentBytes: 64);
+        store.Append(1000, 0, Payload1);
+        store.Append(2000, 1, Payload2);   // 超过分段大小 → 封存并新建分段
+        store.Append(3000, 0, Payload2);
+
+        var records = store.Read(0, long.MaxValue).ToList();
+        Assert.Equal(3, records.Count);
+        Assert.Equal(1000, records[0].UtcMs);
+        Assert.Equal(0, records[0].Direction);
+        Assert.Equal(Payload1, records[0].Data);
+        Assert.Equal(2000, records[1].UtcMs);
+        Assert.Equal(1, records[1].Direction);
+        Assert.Equal(Payload2, records[1].Data);
+        Assert.Equal(3000, records[2].UtcMs);
+        Assert.Equal(0, records[2].Direction);
+        Assert.Equal(Payload2, records[2].Data);
+
+        // 时间范围过滤
+        Assert.Single(store.Read(1500, 2500));
+        Assert.Empty(store.Read(4000, 5000));
+    }
+
+    [Fact]
+    public void Append_ZeroBytesRecord_IsPreserved()
+    {
+        using var store = new ReplaySegmentStore(_dir);
+        store.Append(1000, 0, []);
+        var records = store.Read(0, long.MaxValue).ToList();
+        Assert.Single(records);
+        Assert.Empty(records[0].Data);
+    }
+
+    [Fact]
+    public void Recover_TruncatedPendingFile_TruncatesToLastCompleteRecord()
+    {
+        // 模拟崩溃：手写一个 .pending 文件，最后一条记录不完整
+        Directory.CreateDirectory(Path.Combine(_dir, "segments"));
+        var id = Guid.NewGuid();
+        var path = Path.Combine(_dir, "segments", id.ToString("N") + ".pending");
+        using (var fs = new FileStream(path, FileMode.Create))
+        {
+            fs.Write(Record(5000, 0, Payload1));
+            var partial = Record(6000, 0, Payload2);
+            fs.Write(partial, 0, partial.Length - 3);   // 截断尾部
+        }
+
+        using var store = new ReplaySegmentStore(_dir);
+        var records = store.Read(0, long.MaxValue).ToList();
+        Assert.Single(records);                        // 半截记录被丢弃
+        Assert.Equal(5000, records[0].UtcMs);
+        Assert.Null(Directory.EnumerateFiles(Path.Combine(_dir, "segments"), "*.pending").FirstOrDefault());
+    }
+
+    [Fact]
+    public void Recover_IndexedSegmentMissingFile_RemovedFromIndex()
+    {
+        using (var store = new ReplaySegmentStore(_dir, segmentBytes: 64))
+        {
+            store.Append(1000, 0, Payload1);
+            store.Append(2000, 0, Payload2);   // 封存第一段
+        }
+        // 删除已封存的文件再重开：索引条目应被移除，读不到幻影数据
+        var seg = Directory.EnumerateFiles(Path.Combine(_dir, "segments"), "*.seg").Single();
+        File.Delete(seg);
+
+        using var store2 = new ReplaySegmentStore(_dir);
+        Assert.Empty(store2.Read(0, long.MaxValue));
+    }
+
+    [Fact]
+    public void Prune_ByCutoffAndCapacity_RemovesOldestFirst()
+    {
+        // 40B 载荷 → 每条记录 53B > 分段上限 64B 的一半，每段仅容纳一条记录
+        var big = new byte[40];
+        Array.Fill(big, (byte)'x');
+        using var store = new ReplaySegmentStore(_dir, segmentBytes: 64);
+        store.Append(1000, 0, big);
+        store.Append(2000, 0, big);
+        store.Append(10_000, 0, big);
+        store.Append(20_000, 0, big);
+        Assert.Equal(4, store.Read(0, long.MaxValue).Count());
+
+        // 截止 5000：前两个分段（LastUtcMs < 5000）被淘汰
+        store.Prune(5000, maxBytes: long.MaxValue);
+        var remaining = store.Read(0, long.MaxValue).ToList();
+        Assert.Equal(2, remaining.Count);
+        Assert.Equal(10_000, remaining[0].UtcMs);
+        Assert.Equal(20_000, remaining[1].UtcMs);
+
+        // 容量淘汰：容量只容一个分段 → 最早的（10000）先淘汰
+        store.Prune(0, maxBytes: 64);
+        remaining = store.Read(0, long.MaxValue).ToList();
+        Assert.Single(remaining);
+        Assert.Equal(20_000, remaining[0].UtcMs);
+    }
+
+    [Fact]
+    public void Scan_VisitsExactByteTotals_WithoutYieldingData()
+    {
+        using var store = new ReplaySegmentStore(_dir, segmentBytes: 64);
+        store.Append(1000, 0, Payload1);
+        store.Append(2000, 0, Payload2);
+        store.Append(3000, 0, Payload2);
+
+        long total = 0, count = 0;
+        store.Scan(0, long.MaxValue, (_, length) => { total += length; count++; });
+        Assert.Equal(3, count);
+        Assert.Equal(Payload1.Length + 2 * Payload2.Length, total);
+
+        long inRange = 0;
+        store.Scan(1500, 2500, (_, length) => inRange += length);
+        Assert.Equal(Payload2.Length, inRange);
+    }
+
+    [Fact]
+    public void FlushBuffer_DataSurvivesStoreDisposeWithoutSeal()
+    {
+        // FlushBuffer 只推进 OS 缓冲，进程内数据经 Dispose 正常封存可读
+        var store = new ReplaySegmentStore(_dir);
+        store.Append(1000, 0, Payload1);
+        store.FlushBuffer();
+        store.Dispose();
+
+        using var reopened = new ReplaySegmentStore(_dir, recover: false);
+        Assert.Single(reopened.Read(0, long.MaxValue));
+    }
+
+    [Fact]
+    public void Read_AfterDispose_Throws()
+    {
+        var store = new ReplaySegmentStore(_dir);
+        store.Append(1000, 0, Payload1);
+        store.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => store.Read(0, long.MaxValue).Any());
+        Assert.Throws<ObjectDisposedException>(() => store.Append(2000, 0, Payload1));
+    }
+}

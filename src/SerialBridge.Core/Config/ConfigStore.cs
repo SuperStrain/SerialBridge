@@ -147,6 +147,35 @@ public sealed class ConfigStore
             if (!usedPorts.Add(m.ListenPort))
                 m.ListenPort = FindFreePort(usedPorts); // 防止配置里端口重复导致启动互斥
         }
+        SanitizeReplayRules(s.General);
+        s.General.ReplayApiPort = s.General.ReplayApiPort is < 1024 or > 65535 ? 8765 : s.General.ReplayApiPort;
+    }
+
+    /// <summary>异常规则合法性修复，并把旧版逗号分隔关键字迁移为规则列表。</summary>
+    private static void SanitizeReplayRules(GeneralSettings general)
+    {
+        if (!string.IsNullOrWhiteSpace(general.ReplayKeywords))
+        {
+            // 旧版本只有逗号分隔的普通字符串关键字；迁移后清空旧字段避免重复迁移。
+            general.ReplayRules = general.ReplayKeywords
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Select(pattern => new ReplayRule { Pattern = pattern }).ToList();
+            general.ReplayKeywords = "";
+        }
+        general.ReplayRules ??= GeneralSettings.CreateDefaultReplayRules();
+        var seenPatterns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        general.ReplayRules = general.ReplayRules.Where(r => r is not null)
+            .Where(r => !string.IsNullOrWhiteSpace(r.Pattern))
+            .Where(r => seenPatterns.Add(r.Pattern.Trim()))
+            .Take(100).ToList();
+        foreach (var r in general.ReplayRules)
+        {
+            r.Pattern = r.Pattern.Trim();
+            if (r.Color?.Length != 7 || r.Color[0] != '#' ||
+                !Uri.IsHexDigit(r.Color[1]) || !Uri.IsHexDigit(r.Color[2]) || !Uri.IsHexDigit(r.Color[3]) ||
+                !Uri.IsHexDigit(r.Color[4]) || !Uri.IsHexDigit(r.Color[5]) || !Uri.IsHexDigit(r.Color[6]))
+                r.Color = "#F38BA8";
+        }
     }
 
     /// <summary>格式归一化：仅接受 Text/Hex（大小写不敏感），其余视为 Text。</summary>

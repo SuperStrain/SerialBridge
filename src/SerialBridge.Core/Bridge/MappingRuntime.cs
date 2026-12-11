@@ -150,7 +150,7 @@ public sealed class MappingRuntime : IAsyncDisposable
                 capture.Start();
                 Capture = capture;
                 capture.StateChanged += () => { try { StatusChanged?.Invoke(this); } catch { } };
-                LogX.Info($"映射「{Config.Name}」串口日志已启用：{Config.DataLog.Directory}");
+                LogX.Info($"映射「{Config.Name}」日志回溯已启用：{Config.DataLog.ReplayDirectory(Config.Id)}");
             }
             _state = MappingState.Running;
             StatusChanged?.Invoke(this);
