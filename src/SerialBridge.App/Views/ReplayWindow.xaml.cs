@@ -117,6 +117,21 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         if (Windows.TryGetValue(mappingId, out var window)) window.Close();
     }
 
+    // ---------- 诊断（内部） ----------
+
+    public string DiagnoseDocumentText()
+    {
+        var sb = new StringBuilder();
+        foreach (var block in LogBox.Document.Blocks)
+            if (block is System.Windows.Documents.Paragraph paragraph)
+                foreach (var inline in paragraph.Inlines)
+                    if (inline is System.Windows.Documents.Run run)
+                        sb.Append(run.Text);
+        return sb.ToString();
+    }
+
+    public string DiagnoseStatusText() => StatusText.Text;
+
     // ---------- 初始化与生命周期 ----------
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
