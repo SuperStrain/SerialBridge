@@ -20,14 +20,14 @@ public sealed class ReplaySegmentStore : IDisposable
 
     public sealed record Record(long UtcMs, byte Direction, byte[] Data);
 
-    public ReplaySegmentStore(string directory, long segmentBytes = 4 * 1024 * 1024)
+    public ReplaySegmentStore(string directory, long segmentBytes = 4 * 1024 * 1024, bool recover = true)
     {
         if (segmentBytes < HeaderSize + 1) throw new ArgumentOutOfRangeException(nameof(segmentBytes));
         _directory = Path.Combine(directory, "segments");
         Directory.CreateDirectory(_directory);
         _index = new ReplaySegmentIndex(directory);
         _segmentBytes = segmentBytes;
-        Recover();
+        if (recover) Recover();
     }
 
     private string FilePath(Guid id, string extension) =>
