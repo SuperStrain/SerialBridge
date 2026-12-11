@@ -65,6 +65,10 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
         App.ThemeChanged += SynchronizeTheme;
         _restoreMappingsOnStartup = _general.RestoreMappingsOnStartup;
         _allowLanDiscovery = _general.AllowLanDiscovery;
+        _synchronizingReplayApi = true;
+        _replayApiRemote = _general.ReplayApiRemote;
+        _replayApiPortText = _general.ReplayApiPort.ToString();
+        _synchronizingReplayApi = false;
     }
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private int _themeIndex;
@@ -154,5 +158,70 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     {
         _general.RestoreMappingsOnStartup = value;
         AppServices.SaveSettingsSafe();
+    }
+
+    // ---------- 历史日志 API ----------
+
+    public string ReplayApiToken => _general.ReplayApiToken;
+    public string ReplayApiInfoText =>
+        $"本机 http://127.0.0.1:{_general.ReplayApiPort}/api/v1/history/…（只读，需 Bearer 令牌）";
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private bool _replayApiRemote;
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private string _replayApiPortText = "";
+
+    partial void OnReplayApiRemoteChanged(bool value)
+    {
+        if (_synchronizingReplayApi) return;
+        _general.ReplayApiRemote = value;
+        AppServices.SaveSettingsSafe();
+    }
+
+    partial void OnReplayApiPortTextChanged(string value)
+    {
+        if (_synchronizingReplayApi) return;
+        if (int.TryParse(value?.Trim(), out var port) && port is >= 1024 and <= 65535)
+        {
+            if (_general.ReplayApiPort != port)
+            {
+                _general.ReplayApiPort = port;
+                AppServices.SaveSettingsSafe();
+                OnPropertyChanged(nameof(ReplayApiInfoText));
+            }
+            _errorPort = false;
+        }
+        else if (!string.IsNullOrWhiteSpace(value))
+        {
+            _errorPort = true;
+        }
+        PortHintText = _errorPort
+            ? "端口无效（1024–65535）"
+            : "端口与远程访问开关在重启应用后生效";
+    }
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private string _portHintText = "端口与远程访问开关在重启应用后生效";
+    private bool _errorPort;
+    private bool _synchronizingReplayApi;
+
+    [CommunityToolkit.Mvvm.Input.RelayCommand]
+    private void CopyToken()
+    {
+        try
+        {
+            Clipboard.SetText(_general.ReplayApiToken);
+            PortHintText = "访问令牌已复制到剪贴板";
+        }
+        catch (Exception) { PortHintText = "复制失败，请手动选择令牌复制"; }
+    }
+
+    [CommunityToolkit.Mvvm.Input.RelayCommand]
+    private void RegenerateToken()
+    {
+        _general.ReplayApiToken = Convert.ToHexString(
+            System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        _synchronizingReplayApi = true;
+        try { OnPropertyChanged(nameof(ReplayApiToken)); }
+        finally { _synchronizingReplayApi = false; }
+        AppServices.SaveSettingsSafe();
+        PortHintText = "已生成新令牌（旧令牌立即失效，注意更新 Agent 配置）";
     }
 }

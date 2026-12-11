@@ -74,7 +74,8 @@ public static class AppServices
             Settings.General.ReplayApiToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         try
         {
-            _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken);
+            _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
+                Settings.General.ReplayApiRemote);
             _historyServer.Start();
         }
         catch (Exception ex) { LogX.Warn("历史日志服务启动失败：" + ex.Message); }

@@ -1,0 +1,241 @@
+<ui:FluentWindow
+    x:Class="SerialBridge.App.Views.ReplayWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    Title="日志回溯"
+    Width="1060" Height="680"
+    MinWidth="760" MinHeight="480"
+    WindowStartupLocation="CenterOwner"
+    ExtendsContentIntoTitleBar="True"
+    WindowBackdropType="None"
+    Icon="pack://application:,,,/Assets/app.ico"
+    Opacity="0"
+    Background="#1E1E2E">
+
+    <ui:FluentWindow.Resources>
+        <!-- 与串口终端一致的自绘深色标题栏按钮（浅色主题下也保持终端视觉） -->
+        <Style x:Key="ReplayCaptionButton" TargetType="Button">
+            <Setter Property="Width" Value="46" />
+            <Setter Property="Height" Value="38" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#C8CEDA" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#3B4261" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ReplayCloseButton" TargetType="Button" BasedOn="{StaticResource ReplayCaptionButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#D0342C" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <!-- 深色工具条小按钮 -->
+        <Style x:Key="ToolButton" TargetType="Button">
+            <Setter Property="Background" Value="#313244" />
+            <Setter Property="Foreground" Value="#DCD7CF" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="9,4" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" Background="{TemplateBinding Background}" CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#45475A" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bg" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ToolCheck" TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#DCD7CF" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="2,0,10,0" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style x:Key="ToolText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#9399B2" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="ToolBox" TargetType="TextBox">
+            <Setter Property="Background" Value="#11111B" />
+            <Setter Property="Foreground" Value="#DCD7CF" />
+            <Setter Property="CaretBrush" Value="#89B4FA" />
+            <Setter Property="BorderBrush" Value="#585B70" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Padding" Value="5,3" />
+        </Style>
+    </ui:FluentWindow.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 自绘深色标题栏 -->
+        <Border Grid.Row="0" Background="#181825" Height="38"
+                MouseLeftButtonDown="OnTitleBarMouseLeftButtonDown">
+            <Grid>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                    <ui:SymbolIcon Symbol="History24" FontSize="14" Foreground="#89B4FA" />
+                    <TextBlock x:Name="TitleText" Margin="8,0,0,0" VerticalAlignment="Center" FontSize="12.5"
+                               Foreground="#DCD7CF" Text="{Binding Title, RelativeSource={RelativeSource AncestorType=ui:FluentWindow}}" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Style="{StaticResource ReplayCaptionButton}" Content="&#xE921;"
+                            ToolTip="最小化" Click="OnMinimizeClick" />
+                    <Button x:Name="MaxRestoreButton" Style="{StaticResource ReplayCaptionButton}"
+                            Content="&#xE922;" ToolTip="最大化/还原" Click="OnMaximizeClick" />
+                    <Button Style="{StaticResource ReplayCloseButton}" Content="&#xE8BB;"
+                            ToolTip="关闭" Click="OnCloseClick" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- 顶部工具栏：搜索 / 异常规则 / 导出 / 时间戳 / 跟随 -->
+        <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
+            <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                    <TextBox x:Name="SearchBox" Style="{StaticResource ToolBox}" Width="210"
+                             KeyDown="OnSearchKeyDown" TextChanged="OnSearchBoxTextChanged" />
+                    <CheckBox x:Name="SearchCaseCheck" Style="{StaticResource ToolCheck}" Content="大小写"
+                              ToolTip="区分大小写匹配" Checked="OnSearchOptionChanged" Unchecked="OnSearchOptionChanged" />
+                    <CheckBox x:Name="SearchRegexCheck" Style="{StaticResource ToolCheck}" Content="正则"
+                              ToolTip="按 .NET 正则表达式匹配" Checked="OnSearchOptionChanged" Unchecked="OnSearchOptionChanged" />
+                    <Button Style="{StaticResource ToolButton}" Content="上一处" Click="OnSearchPrevClick"
+                            ToolTip="上一个匹配（Shift+Enter）" />
+                    <Button Style="{StaticResource ToolButton}" Content="下一处" Click="OnSearchNextClick"
+                            ToolTip="下一个匹配（Enter）" />
+                    <TextBlock x:Name="SearchCountText" Style="{StaticResource ToolText}" Margin="0,0,12,0"
+                               Text="" MinWidth="70" />
+                    <Button Style="{StaticResource ToolButton}" Content="搜索范围" Click="OnSearchScopeClick"
+                            ToolTip="限定搜索/统计的时间范围（默认全部有效历史）" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+                    <Button Style="{StaticResource ToolButton}" Content="异常规则" Click="OnRulesClick"
+                            ToolTip="管理异常关键字规则（字符串 / 正则、启停、颜色）" />
+                    <Button x:Name="ExportButton" Style="{StaticResource ToolButton}" Content="导出" Click="OnExportClick"
+                            ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
+                    <Button x:Name="ExportCancelButton" Style="{StaticResource ToolButton}" Content="取消导出"
+                            Click="OnExportCancelClick" Visibility="Collapsed" />
+                    <CheckBox x:Name="StampCheck" Style="{StaticResource ToolCheck}" Content="显示时间戳"
+                              IsChecked="True" Checked="OnStampChanged" Unchecked="OnStampChanged"
+                              ToolTip="正文行首显示本地时间（默认包含，导出时另有选择）" />
+                    <CheckBox x:Name="FollowCheck" Style="{StaticResource ToolCheck}" Content="跟随最新"
+                              Checked="OnFollowChanged" Unchecked="OnFollowChanged"
+                              ToolTip="自动滚动到最新日志；手动回溯时自动退出跟随" />
+                    <TextBlock x:Name="SearchScopeText" Style="{StaticResource ToolText}" Margin="8,0,0,0"
+                               Text="搜索范围：全部有效历史" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- 正文：只读终端风格 -->
+        <Border Grid.Row="2" Background="#1E1E2E">
+            <RichTextBox x:Name="LogBox" IsReadOnly="True" IsInactiveSelectionHighlightEnabled="True"
+                         AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                         HorizontalScrollBarVisibility="Auto" BorderThickness="0"
+                         Background="#1E1E2E" Foreground="#CDD6F4"
+                         FontFamily="Consolas" FontSize="13"
+                         Padding="8,6,8,6"
+                         SelectionBrush="#F5C2E7" SelectionOpacity="0.4">
+                <RichTextBox.Resources>
+                    <Style TargetType="FlowDocument">
+                        <Setter Property="FontFamily" Value="Consolas" />
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="LineHeight" Value="18" />
+                        <Setter Property="PagePadding" Value="0" />
+                    </Style>
+                </RichTextBox.Resources>
+            </RichTextBox>
+        </Border>
+
+        <!-- 底部时间轴 -->
+        <Border Grid.Row="3" Background="#181825" Padding="12,8,12,6">
+            <StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                    <TextBlock Style="{StaticResource ToolText}" Text="快速回溯：" Margin="0,0,4,0" />
+                    <Button Style="{StaticResource ToolButton}" Tag="1" Content="最近 1 分钟" Click="OnQuickRangeClick" />
+                    <Button Style="{StaticResource ToolButton}" Tag="5" Content="最近 5 分钟" Click="OnQuickRangeClick" />
+                    <Button Style="{StaticResource ToolButton}" Tag="15" Content="最近 15 分钟" Click="OnQuickRangeClick" />
+                    <Button Style="{StaticResource ToolButton}" Tag="60" Content="最近 60 分钟" Click="OnQuickRangeClick" />
+                    <Button Style="{StaticResource ToolButton}" Content="全部" Click="OnZoomAllClick" />
+                    <Button Style="{StaticResource ToolButton}" Content="跳转最新" Click="OnJumpLatestClick" Margin="6,0,0,0" />
+                    <TextBlock Style="{StaticResource ToolText}" Text="精确时间：" Margin="14,0,4,0" />
+                    <TextBox x:Name="ExactTimeBox" Style="{StaticResource ToolBox}" Width="150"
+                             Text="yyyy-MM-dd HH:mm:ss" Foreground="#6C7086"
+                             GotKeyboardFocus="OnExactTimeGotFocus" LostKeyboardFocus="OnExactTimeLostFocus" />
+                    <Button Style="{StaticResource ToolButton}" Content="跳转" Click="OnExactJumpClick" />
+                    <TextBlock x:Name="HoverTimeText" Style="{StaticResource ToolText}" Margin="14,0,0,0"
+                               Text="" Foreground="#89B4FA" />
+                </StackPanel>
+                <Canvas x:Name="DensityCanvas" Height="52" Background="#11111B"
+                        MouseMove="OnDensityMouseMove" MouseLeave="OnDensityMouseLeave"
+                        MouseLeftButtonDown="OnDensityClick" ClipToBounds="True"
+                        Cursor="Cross" />
+                <Slider x:Name="TimelineSlider" Minimum="0" Maximum="10000" SmallChange="1"
+                        IsMoveToPointEnabled="True" Margin="0,2,0,0"
+                        ValueChanged="OnSliderValueChanged" />
+            </StackPanel>
+        </Border>
+
+        <!-- 状态栏 -->
+        <Border Grid.Row="4" Background="#181825" Padding="12,4,12,6"
+                BorderThickness="0,1,0,0" BorderBrush="#313244">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="StatusText" Grid.Column="0" FontSize="11.5" Foreground="#9399B2"
+                           TextTrimming="CharacterEllipsis" Text="正在加载…" />
+                <TextBlock x:Name="StorageText" Grid.Column="1" FontSize="11.5" Foreground="#9399B2" Margin="16,0,0,0" />
+            </Grid>
+        </Border>
+    </Grid>
+</ui:FluentWindow>

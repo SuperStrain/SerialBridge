@@ -198,13 +198,35 @@ public partial class MappingViewModel : ObservableObject
     private async Task DeleteAsync()
     {
         var result = MessageBox.Show(
-            $"确定删除映射「{Config.Name}」吗？\n（运行中的串口与监听端口将立即释放，且此映射的客户端连接历史将永久删除）",
-            "删除映射", MessageBoxButton.YesNo, MessageBoxImage.Question,
+            $"确定删除映射「{Config.Name}」吗？\n（运行中的串口与监听端口将立即释放，客户端连接历史将永久删除）\n\n" +
+            "是：删除映射并同时删除该映射的历史日志\n" +
+            "否：仅删除映射，保留历史日志（默认）\n" +
+            "取消：不删除",
+            "删除映射", MessageBoxButton.YesNoCancel, MessageBoxImage.Question,
             MessageBoxResult.No);
-        if (result != MessageBoxResult.Yes) return;
+        if (result == MessageBoxResult.Cancel) return;
+        ReplayWindow.CloseFor(Config.Id);   // 先关闭回溯窗口，释放只读文件句柄
         try
         {
             await AppServices.Manager.RemoveMappingAsync(Runtime);
+            if (result == MessageBoxResult.Yes)
+            {
+                var dir = Config.DataLog.ReplayDirectory(Config.Id);
+                if (Directory.Exists(dir))
+                {
+                    try
+                    {
+                        Directory.Delete(dir, recursive: true);
+                        LogX.Info($"已删除映射历史日志：{dir}");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogX.Warn($"历史日志删除失败（已保留）：{ex.Message}");
+                        MessageBox.Show($"历史日志删除失败，已保留：{ex.Message}", "删除映射",
+                            MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
+            }
             AppServices.SaveSettings();
         }
         catch (Exception ex)

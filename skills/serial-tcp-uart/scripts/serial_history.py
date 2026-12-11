@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -28,6 +29,11 @@ def main():
     p.add_argument("--end")
     p.add_argument("--last")
     p.add_argument("--keyword")
+    p.add_argument("--regex", action="store_true",
+                   help="treat --keyword as a regular expression")
+    p.add_argument("--case-sensitive", action="store_true")
+    p.add_argument("--no-timestamp", action="store_true",
+                   help="print raw line text without a timestamp prefix")
     p.add_argument("--capture")
     p.add_argument("--max-output-bytes", type=int, default=65536)
     args = p.parse_args()
@@ -45,13 +51,19 @@ def main():
         params["mapping_port"] = args.mapping_port
     elif args.action != "list":
         p.error("select a mapping")
+    if args.keyword and len(args.keyword.encode()) > 256:
+        p.error("keyword too long")
 
     def request(action, query):
         scheme = "https" if args.https else "http"
         url = f"{scheme}://{args.host}:{args.api_port}/api/v1/history/{action}?" + urllib.parse.urlencode(query)
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
-        with urllib.request.urlopen(req, timeout=35) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(req, timeout=35) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace").strip()
+            raise SystemExit(f"request failed ({exc.code}): {detail}") from None
 
     if args.action in ("list", "range"):
         print(json.dumps(request("mappings" if args.action == "list" else "range", params), ensure_ascii=False))
@@ -79,6 +91,10 @@ def main():
     params.update(start=max(start, available["earliest_utc_ms"]), end=end, limit=500, offset=0)
     if args.keyword:
         params["keyword"] = args.keyword
+    if args.regex:
+        params["regex"] = "1"
+    if args.case_sensitive:
+        params["case"] = "1"
     if args.action == "search" and not args.keyword:
         p.error("--keyword required")
     output = open(args.capture, "wb") if args.capture else None
@@ -88,8 +104,11 @@ def main():
         while True:
             page = request(args.action, params)
             for row in page["records"]:
-                stamp = dt.datetime.fromtimestamp(row["utc_ms"] / 1000, dt.timezone.utc).isoformat()
-                data = (f"[{stamp}] {row['text']}\n").encode("utf-8")
+                if args.no_timestamp:
+                    data = (row["text"] + "\n").encode("utf-8")
+                else:
+                    stamp = dt.datetime.fromtimestamp(row["utc_ms"] / 1000, dt.timezone.utc).isoformat()
+                    data = (f"[{stamp}] {row['text']}\n").encode("utf-8")
                 if output:
                     output.write(data)
                 if len(data) <= remaining:
@@ -100,6 +119,8 @@ def main():
                     remaining = 0
             offset = page.get("next_offset")
             if offset is None:
+                if page.get("truncated"):
+                    print("Result truncated server-side; use --capture for complete results.", file=sys.stderr)
                 break
             if not output and remaining == 0:
                 truncated = True

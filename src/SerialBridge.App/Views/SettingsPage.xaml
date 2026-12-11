@@ -93,6 +93,42 @@
                 </Grid>
             </Border>
 
+            <TextBlock Text="历史日志 API（只读）" FontSize="14" FontWeight="SemiBold" Margin="0,16,0,8"
+                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Border Style="{StaticResource SettingsRowStyle}">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <StackPanel>
+                            <TextBlock Text="允许局域网内的 AI Agent 访问历史日志" FontSize="13.5"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                            <TextBlock Text="{Binding ReplayApiInfoText}" FontSize="11.5" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Text="{Binding PortHintText}" FontSize="11.5" Margin="0,2,0,0"
+                                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <TextBlock Text="端口" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12.5" />
+                        <TextBox Text="{Binding ReplayApiPortText, UpdateSourceTrigger=PropertyChanged}"
+                                 Width="70" VerticalAlignment="Center" />
+                        <CheckBox Content="远程访问（默认关闭，仅本机可用）" IsChecked="{Binding ReplayApiRemote}"
+                                  VerticalAlignment="Center" Margin="16,0,0,0" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <TextBlock Text="访问令牌：" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12.5" />
+                        <TextBlock VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12.5"
+                                   ToolTip="{Binding ReplayApiToken}" MaxWidth="300" TextTrimming="CharacterEllipsis"
+                                   Text="{Binding ReplayApiToken}" />
+                        <ui:Button Content="复制令牌" Command="{Binding CopyTokenCommand}" Margin="10,0,0,0" />
+                        <ui:Button Content="重新生成" Command="{Binding RegenerateTokenCommand}" Margin="6,0,0,0"
+                                   ToolTip="生成新令牌，旧令牌立即失效" />
+                    </StackPanel>
+                    <TextBlock FontSize="11.5" Margin="0,8,0,0" TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                               Text="历史查询不占用实时串口连接名额。远程访问开启后监听所有网卡，仍必须携带令牌；原始 TCP 透传不提供加密，请通过 HTTPS 或可信加密网络访问。所有令牌一旦泄露请立即重新生成。" />
+                </StackPanel>
+            </Border>
+
             <TextBlock Text="关于" FontSize="14" FontWeight="SemiBold" Margin="0,16,0,8"
                        Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
             <Border Style="{StaticResource SettingsRowStyle}">

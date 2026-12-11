@@ -72,11 +72,11 @@ public sealed class MainWindowLayoutTests
         Assert.Contains(header.Descendants(), e => (string?)e.Attribute("Text") == "映射名称");
         Assert.Equal("1", (string?)mappingItems.Parent?.Attribute("Grid.Row"));
 
-        // 行操作区包含 5 个渐进显现的快捷图标与"···"收纳菜单
+        // 行操作区包含 5 个渐进显现的快捷图标与"···"收纳菜单（打开日志目录已替换为日志回溯）
         var rowTemplate = document.Descendants().Single(e =>
             e.Name.LocalName == "DataTemplate" &&
             (string?)e.Attribute(Xaml + "Key") == "MappingCardTemplate");
-        foreach (var symbol in new[] { "PeopleTeam24", "ArrowSwap24", "Folder24", "EditSettings24", "DeleteDismiss24" })
+        foreach (var symbol in new[] { "PeopleTeam24", "ArrowSwap24", "History24", "EditSettings24", "DeleteDismiss24" })
             Assert.Contains(rowTemplate.Descendants(), e => (string?)e.Attribute("Symbol") == symbol);
         Assert.Contains(rowTemplate.Descendants(), e =>
             ((string?)e.Attribute("Visibility"))?.Contains("IntBelowToVisibility") == true);
