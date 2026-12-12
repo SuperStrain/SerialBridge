@@ -388,7 +388,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private void OnStampChanged(object sender, RoutedEventArgs e)
     {
         if (!_webViewReady || _history.Count == 0) return;
-        _ = SendSetHistoryAsync(_history, "top");
+        _ = SendSetHistoryAsync(_history, "keep");   // 切换时间戳保持浏览位置
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
