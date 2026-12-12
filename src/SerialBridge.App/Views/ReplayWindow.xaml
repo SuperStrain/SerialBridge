@@ -111,6 +111,8 @@
                         ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
                 <ui:Button x:Name="ExportCancelButton" Content="取消导出"
                         Click="OnExportCancelClick" Visibility="Collapsed" Margin="-6,0,0,0" />
+                <ui:Button x:Name="ClearButton" Content="清空" Click="OnClearClick" Margin="6,0,0,0"
+                        ToolTip="清空该映射的全部回溯日志（不可恢复，记录继续进行）" />
             </StackPanel>
         </Border>
 

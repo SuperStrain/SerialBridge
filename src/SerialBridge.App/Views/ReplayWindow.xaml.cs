@@ -466,6 +466,60 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _ = SendSetHistoryAsync(_history, "keep");   // 切换时间戳保持浏览位置
     }
 
+    // ---------- 清空 ----------
+
+    private async void OnClearClick(object sender, RoutedEventArgs e)
+    {
+        if (_exporting) return;
+        long bytes = 0;
+        var since = "";
+        try
+        {
+            var range = await Task.Run(() => ReplayQuery.GetRange(_mapping));
+            if (range.Earliest is null)
+            {
+                StatusText.Text = "暂无历史日志，无需清空";
+                return;
+            }
+            bytes = range.Bytes;
+            since = $"\n记录自 {ToLocal(range.Earliest.Value):yyyy-MM-dd HH:mm} 起，已用 {MappingViewModel.FormatBytes(bytes)}";
+        }
+        catch (Exception ex) { StatusText.Text = "读取日志占用失败：" + ex.Message; return; }
+
+        var ask = MessageBox.Show(this,
+            $"确定清空映射「{_mapping.Config.Name}」的全部回溯日志吗？{since}\n\n" +
+            "清空后不可恢复；清空后映射将继续记录新日志。",
+            "清空回溯日志", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        if (ask != MessageBoxResult.Yes) return;
+        try
+        {
+            await Task.Run(() =>
+            {
+                var store = _mapping.Capture?.ReplayStore;
+                if (store is not null)
+                {
+                    store.Reset();   // 映射运行中：直接重置活跃存储，记录不中断
+                    return;
+                }
+                var dir = _mapping.Config.DataLog.ReplayDirectory(_mapping.Config.Id);
+                using var temp = new ReplaySegmentStore(dir, recover: false);
+                temp.Reset();
+            });
+            // 立即清空视图与状态（不等 2 秒刷新）
+            _history.Clear();
+            _hasMoreOlder = _hasMoreNewer = false;
+            _viewportUtcMs = null;
+            _gaps = [];
+            _evicted = false;
+            _first = _last = 0;
+            _nextGapsRefresh = DateTime.MinValue;
+            await SendSetHistoryAsync([], "top");
+            UpdateCaptureStatus();
+            StorageText.Text = $"已用 0 B / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
+        }
+        catch (Exception ex) { StatusText.Text = "清空失败：" + ex.Message; }
+    }
+
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;

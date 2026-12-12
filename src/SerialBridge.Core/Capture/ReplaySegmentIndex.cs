@@ -87,4 +87,13 @@ public sealed class ReplaySegmentIndex
         cmd.Parameters.AddWithValue("$id", id.ToString("N"));
         cmd.ExecuteNonQuery();
     }
+
+    /// <summary>清空全部索引行（配合分片文件删除，用于一键清空回溯日志）。</summary>
+    public void Clear()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM ReplaySegments;";
+        cmd.ExecuteNonQuery();
+    }
 }

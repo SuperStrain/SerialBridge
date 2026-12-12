@@ -277,6 +277,29 @@ public sealed class ReplaySegmentStore : IDisposable
     /// <summary>是否发生过容量淘汰（供状态栏/API 提示最早的日志已被移除）。</summary>
     public bool HasEvicted { get; private set; }
 
+    /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引，恢复到空库状态。
+    /// 在与写入/淘汰相同的锁内执行，映射继续记录时也可安全调用（无需先停止）。</summary>
+    public void Reset()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _writer?.Dispose();
+            _writer = null;
+            _stream?.Dispose();
+            _stream = null;
+            foreach (var path in Directory.EnumerateFiles(_directory))
+            {
+                try { File.Delete(path); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            _index.Clear();
+            _id = Guid.Empty;
+            _first = _last = 0;
+            HasEvicted = false;
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)

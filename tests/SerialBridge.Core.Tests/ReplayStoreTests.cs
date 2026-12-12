@@ -56,6 +56,40 @@ public sealed class ReplayStoreTests : IDisposable
     }
 
     [Fact]
+    public void Reset_EmptiesStore_AllowsFreshRecording_AndSurvivesReopen()
+    {
+        using (var store = new ReplaySegmentStore(_dir, segmentBytes: 64))
+        {
+            store.Append(1000, 0, Payload1);
+            store.Append(2000, 1, Payload2);
+            store.Flush();                     // 封存第一个分段
+            store.Append(3000, 0, Payload1);
+            Assert.Equal(2, store.GetSegments(0, long.MaxValue).Count);
+
+            store.Reset();
+            Assert.Empty(store.GetSegments(0, long.MaxValue));
+            Assert.Empty(store.Read(0, long.MaxValue));
+            Assert.False(store.HasEvicted);
+
+            // 清空后可继续记录，如同全新存储
+            store.Append(4000, 0, Payload2);
+            var records = store.Read(0, long.MaxValue).ToList();
+            Assert.Single(records);
+            Assert.Equal(4000, records[0].UtcMs);
+            Assert.Equal(Payload2, records[0].Data);
+        }
+
+        // 重新打开（模拟应用重启）仍只看到清空后的数据
+        using (var reopened = new ReplaySegmentStore(_dir))
+        {
+            var records = reopened.Read(0, long.MaxValue).ToList();
+            Assert.Single(records);
+            Assert.Equal(4000, records[0].UtcMs);
+            Assert.Equal(Payload2, records[0].Data);
+        }
+    }
+
+    [Fact]
     public void Append_ZeroBytesRecord_IsPreserved()
     {
         using var store = new ReplaySegmentStore(_dir);
