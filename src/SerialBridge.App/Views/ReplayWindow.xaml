@@ -100,18 +100,18 @@
             </Grid>
         </Border>
 
-        <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口 -->
+        <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口（右对齐） -->
         <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
-            <StackPanel Orientation="Horizontal">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <CheckBox x:Name="StampCheck" Style="{StaticResource ToolCheck}" Content="显示时间戳"
+                          Checked="OnStampChanged" Unchecked="OnStampChanged" Margin="0,0,6,0"
+                          ToolTip="正文行首显示本地时间（默认不显示，勾选后显示；导出时另有选择）" />
+                <ui:Button Content="搜索" Click="OnFindOpenClick"
+                        ToolTip="搜索日志（Ctrl+F）" Margin="0,0,6,0" />
                 <ui:Button x:Name="ExportButton" Content="导出" Click="OnExportClick"
                         ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
                 <ui:Button x:Name="ExportCancelButton" Content="取消导出"
-                        Click="OnExportCancelClick" Visibility="Collapsed" />
-                <CheckBox x:Name="StampCheck" Style="{StaticResource ToolCheck}" Content="显示时间戳"
-                          Checked="OnStampChanged" Unchecked="OnStampChanged"
-                          ToolTip="正文行首显示本地时间（默认不显示，勾选后显示；导出时另有选择）" />
-                <ui:Button Content="搜索" Click="OnFindOpenClick"
-                        ToolTip="搜索日志（Ctrl+F）" Margin="6,0,0,0" />
+                        Click="OnExportCancelClick" Visibility="Collapsed" Margin="-6,0,0,0" />
             </StackPanel>
         </Border>
 
