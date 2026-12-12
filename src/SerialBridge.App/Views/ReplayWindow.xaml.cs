@@ -1,12 +1,9 @@
-using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
 using SerialBridge.App.Services;
 using SerialBridge.App.ViewModels;
 using SerialBridge.Core.Bridge;
@@ -16,20 +13,18 @@ using SerialBridge.Core.Models;
 namespace SerialBridge.App.Views;
 
 /// <summary>
-/// 日志回溯窗口：只读历史查看，沿用串口终端的深色视觉与 Consolas 字体。
-/// 正文连续分页加载 + 悬浮搜索（与串口终端一致）+ 导出/异常规则高亮；
-/// 导航只通过垂直滚动条（边缘自动加载前后内容）与搜索完成。
-/// 打开时定位到最早的有效日志；视图只随手动操作移动，绝不自动滚动。
+/// 日志回溯窗口：正文与实时串口终端使用同一套 WebView2 + xterm.js 渲染
+/// （设备原始字节含 ANSI 颜色直接进 xterm），滚动条、查找栏（Ctrl+F、
+/// Enter/Shift+Enter、Esc）、字体、换行、配色因此逐像素一致。
+/// 打开时定位到最早的有效日志；滚动到上下边缘自动加载前/后内容；
 /// 日志无时间限制，仅按存储容量淘汰最旧数据（状态栏有淘汰提示）。
-/// 回溯不向设备发送任何数据，也不占用实时串口连接名额。
+/// 视图只随手动滚动移动，绝不自动滚动。
 /// </summary>
 public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 {
-    private const int BackPageLines = 400;      // 向上翻页行数
-    private const int ForwardPageLines = 600;   // 初始向后加载行数
-    private const int MaxBufferLines = 1200;    // 正文缓冲上限（防大日志占满内存）
-    private const int MaxSearchPages = 2000;    // 单次“下一处”最多向下翻页数
-    private const double LineHeightPx = 19;     // 与 FlowDocument LineHeight 保持一致
+    private const int InitialChunkLines = 1500;   // 打开时加载的行数
+    private const int ChunkLines = 1500;          // 每次翻页加载的行数
+    private const int MaxHistoryLines = 20000;    // 已加载内容上限（防大日志占满内存）
 
     private static readonly Dictionary<Guid, ReplayWindow> Windows = new();
 
@@ -37,37 +32,19 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private readonly DispatcherTimer _refreshTimer;
     private DateTime _nextGapsRefresh = DateTime.MinValue;
 
-    // 有效历史范围与快速回溯视图（搜索范围“当前视图”用）
+    // 有效历史范围
     private long _first, _last;
     private IReadOnlyList<ReplayQuery.Gap> _gaps = [];
-    private bool _evicted;                           // 早期日志已按容量淘汰
+    private bool _evicted;                            // 早期日志已按容量淘汰
 
-    // 正文缓冲与翻页状态
-    private List<ReplayQuery.Line> _lines = [];
-    private bool _hasMoreBefore, _hasMoreAfter;
+    // 已加载的历史窗口（原始文本；时间戳在发送时按开关拼接）
+    private readonly List<ReplayQuery.Line> _history = [];
+    private bool _hasMoreOlder, _hasMoreNewer;
+    private bool _loadingChunk;
+    private bool _webViewReady;
 
-    // 异常规则匹配器（规则集指纹变化时重建并重扫）
-    private ReplayRuleMatcher? _matcher;
-    private string _rulesFingerprint = "";
-
-    // 后台任务取消
-    private CancellationTokenSource? _loadCts;
-    private CancellationTokenSource? _searchCountCts;
     private CancellationTokenSource? _exportCts;
     private bool _exporting;
-
-    // 搜索状态
-    private Func<string, bool>? _searchPredicate;
-    private readonly List<(int Line, int Start, int Length)> _searchMatches = [];
-    private int _searchCurrent = -1;
-    private long _searchPosTime = long.MinValue;    // 已扫描到的位置（上一命中时间）
-    private int _searchPosStart;
-    private bool _searchWrapped;
-    private int _searchTotal = -1;                  // 范围内命中行数（后台统计）
-
-    private ScrollViewer? _logScroll;
-    private bool _renderQueued;
-    private readonly DispatcherTimer _searchDebounce;   // 搜索输入防抖
 
     public ReplayWindow(MappingRuntime mapping)
     {
@@ -77,16 +54,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         Opacity = 1;
         Loaded += OnLoaded;
         Closed += OnWindowClosed;
-        ReplayRulesWindow.RulesChanged += OnRulesChanged;
 
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _refreshTimer.Tick += async (_, _) => await OnRefreshTickAsync();
-        _searchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-        _searchDebounce.Tick += async (_, _) =>
-        {
-            _searchDebounce.Stop();
-            await RestartSearchAsync();
-        };
     }
 
     public static void OpenFor(MappingRuntime mapping)
@@ -112,9 +82,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        _logScroll = LogBox.Template?.FindName("PART_ContentHost", LogBox) as ScrollViewer;
-        if (_logScroll is not null) _logScroll.ScrollChanged += OnLogScrollChanged;
         _refreshTimer.Start();
+        await InitializeWebViewAsync();
         await RefreshRangeAsync();
     }
 
@@ -122,33 +91,84 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     {
         Windows.Remove(_mapping.Config.Id);
         _refreshTimer.Stop();
-        _searchDebounce.Stop();
-        ReplayRulesWindow.RulesChanged -= OnRulesChanged;
-        _loadCts?.Cancel();
-        _searchCountCts?.Cancel();
         _exportCts?.Cancel();
     }
 
-    private void OnTitleBarMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private async Task InitializeWebViewAsync()
     {
-        if (e.ClickCount == 2) { ToggleMaximize(); return; }
-        if (e.ButtonState == MouseButtonState.Pressed)
+        try
         {
-            try { DragMove(); } catch (InvalidOperationException) { /* 已在拖动中 */ }
+            var userDataFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SerialBridge", "WebView2");
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+            await Web.EnsureCoreWebView2Async(env);
+
+            // 浏览器快捷键交给页面处理（页面已实现 Ctrl+F / F3 / Esc）。
+            Web.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
+
+            // 本地资源映射（与实时终端共用同一套 xterm.js 资源）
+            var terminalDir = Path.Combine(AppContext.BaseDirectory, "Assets", "terminal");
+            Web.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                "terminal.serialbridge.local", terminalDir,
+                CoreWebView2HostResourceAccessKind.Allow);
+
+            Web.CoreWebView2.WebMessageReceived += OnWebMessage;
+            Web.Source = new Uri("https://terminal.serialbridge.local/replay.html");
+        }
+        catch (Exception ex)
+        {
+            WebViewLoadingText.Text = "日志视图组件初始化失败。";
+            MessageBox.Show(
+                "日志视图组件初始化失败（可能缺少 Microsoft Edge WebView2 运行时）。\n" +
+                "请安装 WebView2 Runtime 后重试：https://developer.microsoft.com/microsoft-edge/webview2/\n\n" +
+                ex.Message, "日志回溯", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-    private void OnMaximizeClick(object sender, RoutedEventArgs e) => ToggleMaximize();
-    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
-
-    private void ToggleMaximize()
+    private async void OnWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-        MaxRestoreButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
+        try
+        {
+            // 页面发送小写 "type"（与实时终端的消息协议一致）
+            using var message = System.Text.Json.JsonDocument.Parse(e.WebMessageAsJson);
+            var root = message.RootElement;
+            var type = root.GetProperty("type").GetString();
+            switch (type)
+            {
+                case "ready":
+                    _webViewReady = true;
+                    WebViewLoadingHost.Visibility = Visibility.Collapsed;
+                    Web.Visibility = Visibility.Visible;
+                    _ = LoadInitialAsync();
+                    break;
+                case "loadOlder":
+                    _ = LoadOlderAsync();
+                    break;
+                case "loadNewer":
+                    _ = LoadNewerAsync();
+                    break;
+                case "pasteFind":
+                    var clip = "";
+                    try { if (Clipboard.ContainsText()) clip = Clipboard.GetText(); } catch { }
+                    if (!string.IsNullOrEmpty(clip))
+                        await Web.ExecuteScriptAsync("window.setFindText(" +
+                            System.Text.Json.JsonSerializer.Serialize(clip) + ")");
+                    break;
+                case "copy":
+                    var selection = root.TryGetProperty("text", out var textEl)
+                        ? textEl.GetString() : null;
+                    if (!string.IsNullOrEmpty(selection))
+                    {
+                        try { Clipboard.SetText(selection); } catch { }
+                    }
+                    break;
+            }
+        }
+        catch (Exception ex) { StatusText.Text = "日志视图消息处理失败：" + ex.Message; }
     }
 
-    // ---------- 范围刷新与跟随 ----------
+    // ---------- 范围刷新与状态栏 ----------
 
     private async Task OnRefreshTickAsync()
     {
@@ -158,10 +178,11 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             var range = await Task.Run(() => ReplayQuery.GetRange(_mapping));
             if (range.Earliest is null || range.Latest is null)
             {
-                if (_lines.Count > 0 || _first > 0)
+                if (_history.Count > 0 || _first > 0)
                 {
-                    _lines = []; _first = _last = 0;
-                    RenderLog();
+                    _history.Clear();
+                    _first = _last = 0;
+                    await SendSetHistoryAsync([], "top");
                 }
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
                 StorageText.Text = "";
@@ -171,23 +192,15 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (_first == 0 || range.Earliest.Value < _first) _first = range.Earliest.Value;
             _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
-            if (_lines.Count == 0)
+            if (DateTime.UtcNow >= _nextGapsRefresh)
             {
-                // 打开时还没有数据，之后数据到达：定位到最早的日志
                 _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
                 _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
-                await JumpToTimeAsync(_first);
             }
-            else
-            {
-                if (DateTime.UtcNow >= _nextGapsRefresh)
-                {
-                    _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
-                    _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
-                }
-                // 刷新只更新状态，不移动正文视图
-            }
+            // 刷新只更新状态，不移动正文视图
             UpdateCaptureStatus();
+            if (_history.Count == 0 && !_loadingChunk && _webViewReady)
+                await LoadInitialAsync();   // 打开时还没有数据，之后数据到达
         }
         catch (Exception ex) { StatusText.Text = "刷新失败：" + ex.Message; }
     }
@@ -199,8 +212,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             var range = await Task.Run(() => ReplayQuery.GetRange(_mapping));
             if (range.Earliest is null || range.Latest is null)
             {
-                _lines = []; _first = _last = 0;
-                RenderLog();
+                _history.Clear();
+                _first = _last = 0;
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
                 StorageText.Text = "";
                 return;
@@ -212,7 +225,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
             _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
             UpdateCaptureStatus();
-            await JumpToTimeAsync(_first);   // 打开窗口：显示距离当前时间最远的日志
+            if (_webViewReady && _history.Count == 0 && !_loadingChunk)
+                await LoadInitialAsync();   // 打开窗口：显示距离当前时间最远的日志
         }
         catch (Exception ex) { StatusText.Text = "加载失败：" + ex.Message; }
     }
@@ -239,399 +253,144 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private static DateTime ToLocal(long utcMs) =>
         DateTimeOffset.FromUnixTimeMilliseconds(utcMs).ToLocalTime().DateTime;
 
-    // ---------- 正文加载与分页 ----------
+    // ---------- 历史分块加载（滚动到上下边缘触发，来自页面） ----------
 
-    private async Task JumpToTimeAsync(long time, long? selectTime = null)
+    private async Task LoadInitialAsync()
     {
-        _loadCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _loadCts = cts;
+        if (!_webViewReady || _loadingChunk || _history.Count > 0 || _first <= 0) return;
+        _loadingChunk = true;
         try
         {
-            var anchor = Math.Clamp(time, _first, _last);
-            var window = await Task.Run(() => LoadWindowCore(anchor, cts.Token), cts.Token);
-            if (cts.IsCancellationRequested) return;
-            _lines = window.Lines;
-            _hasMoreBefore = window.HasMoreBefore;
-            _hasMoreAfter = window.HasMoreAfter;
-            RenderLog();
-            if (selectTime is { } target)
+            var chunk = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
+                .Take(InitialChunkLines).ToList());
+            if (chunk.Count == 0) return;
+            _history.AddRange(chunk);
+            _hasMoreOlder = false;   // 从最早开始加载
+            _hasMoreNewer = _history.Count >= InitialChunkLines;
+            await SendSetHistoryAsync(_history, "top");
+        }
+        catch (Exception ex) { StatusText.Text = ex.Message; }
+        finally { _loadingChunk = false; }
+    }
+
+    private async Task LoadOlderAsync()
+    {
+        if (!_webViewReady || _loadingChunk || _history.Count == 0 || !_hasMoreOlder) return;
+        _loadingChunk = true;
+        try
+        {
+            var remaining = MaxHistoryLines - _history.Count;
+            if (remaining <= 0)
             {
-                var idx = _lines.FindIndex(l => l.UtcMs >= target);
-                if (idx >= 0)
-                {
-                    var offset = (idx - VisibleLineCount() / 3) * LineHeightPx;
-                    _logScroll?.ScrollToVerticalOffset(Math.Max(0, offset));
-                }
+                StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行），可缩小时间范围后导出查看";
+                await SendEdgeHandledAsync();
+                return;
             }
-            else _logScroll?.ScrollToHome();
+            var take = Math.Min(ChunkLines, remaining);
+            var older = await Task.Run(() =>
+                ReplayQuery.ReadLastLines(_mapping, _history[0].UtcMs, take));
+            if (older.Count == 0)
+            {
+                _hasMoreOlder = false;
+                await SendEdgeHandledAsync();
+                return;
+            }
+            var added = older.Count;
+            _history.InsertRange(0, older);
+            if (_history.Count > MaxHistoryLines)
+            {
+                // 超上限时丢最旧的已加载行（较少发生：仅当加载区起点本不在最早）
+                var drop = _history.Count - MaxHistoryLines;
+                _history.RemoveRange(0, drop);
+                added = Math.Max(0, added - drop);
+            }
+            // 前插后整体重设，并把视口恢复到原先的首行（现在位于第 added 行）
+            await SendSetHistoryAsync(_history, added);
         }
-        catch (OperationCanceledException) { }
         catch (Exception ex) { StatusText.Text = ex.Message; }
-        finally { if (ReferenceEquals(_loadCts, cts)) _loadCts = null; cts.Dispose(); }
+        finally { _loadingChunk = false; }
     }
 
-    /// <summary>围绕锚点装配一页正文：锚点前至多 BackPage+1 行（用于判断是否还有更早数据），
-    /// 之后从锚点前最后一行顺序续读。时间相同的多行按枚举顺序衔接，不丢不重。</summary>
-    private (List<ReplayQuery.Line> Lines, bool HasMoreBefore, bool HasMoreAfter) LoadWindowCore(
-        long anchor, CancellationToken ct)
+    private async Task LoadNewerAsync()
     {
-        var rawBack = ReplayQuery.ReadLastLines(_mapping, anchor, BackPageLines + 2, ct,
-            filter: IsDisplayLine).ToList();
-        var truncated = rawBack.Count > BackPageLines;
-        var back = truncated
-            ? rawBack.Skip(rawBack.Count - BackPageLines).ToList()
-            : rawBack;
-        var resume = back.Count > 0 ? back[^1].UtcMs : anchor;
-        var forward = DisplayLines(ReplayQuery.Read(_mapping, resume, _last, ct))
-            .Skip(back.Count > 0 ? 1 : 0)
-            .Take(ForwardPageLines + 1).ToList();
-        var hasMoreAfter = forward.Count > ForwardPageLines;
-        if (hasMoreAfter) forward.RemoveAt(forward.Count - 1);
-        var lines = new List<ReplayQuery.Line>(back.Count + forward.Count);
-        lines.AddRange(back);
-        lines.AddRange(forward);
-        return (lines, truncated, hasMoreAfter);
-    }
-
-    private async Task PageUpAsync()
-    {
-        if (_lines.Count == 0 || !_hasMoreBefore || _exporting) return;
-        _loadCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _loadCts = cts;
+        if (!_webViewReady || _loadingChunk || _history.Count == 0 || !_hasMoreNewer) return;
+        _loadingChunk = true;
         try
         {
-            var raw = await Task.Run(() =>
-                ReplayQuery.ReadLastLines(_mapping, _lines[0].UtcMs, BackPageLines + 1, cts.Token,
-                    filter: IsDisplayLine).ToList(),
-                cts.Token);
-            if (cts.IsCancellationRequested || raw.Count == 0) return;
-            _hasMoreBefore = raw.Count > BackPageLines;
-            if (_hasMoreBefore) raw.RemoveAt(raw.Count - 1);
-            _lines.InsertRange(0, raw);
-            TrimBuffer();
-            RenderLog();
-            // 重建文档后恢复滚动位置到原先首行
-            _logScroll?.ScrollToVerticalOffset(raw.Count * LineHeightPx);
+            var remaining = MaxHistoryLines - _history.Count;
+            if (remaining <= 0)
+            {
+                StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行）";
+                await SendEdgeHandledAsync();
+                return;
+            }
+            var take = Math.Min(ChunkLines, remaining);
+            var newer = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
+                .Skip(_history.Count).Take(take).ToList());
+            if (newer.Count == 0)
+            {
+                _hasMoreNewer = false;
+                await SendEdgeHandledAsync();
+                return;
+            }
+            _history.AddRange(newer);
+            await SendAppendAsync(newer);
         }
-        catch (OperationCanceledException) { }
         catch (Exception ex) { StatusText.Text = ex.Message; }
-        finally { if (ReferenceEquals(_loadCts, cts)) _loadCts = null; cts.Dispose(); }
+        finally { _loadingChunk = false; }
     }
 
-    private async Task PageDownAsync()
+    // ---------- 与页面的桥接 ----------
+
+    private async Task SendSetHistoryAsync(IReadOnlyList<ReplayQuery.Line> lines, object scrollTop)
     {
-        if (_lines.Count == 0 || !_hasMoreAfter || _exporting) return;
-        _loadCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _loadCts = cts;
-        try
-        {
-            var last = _lines[^1].UtcMs;
-            var raw = await Task.Run(() => DisplayLines(ReplayQuery.Read(_mapping, last, _last, cts.Token))
-                .Skip(1).Take(BackPageLines + 1).ToList(), cts.Token);
-            if (cts.IsCancellationRequested) return;
-            if (raw.Count == 0) { _hasMoreAfter = false; return; }
-            _hasMoreAfter = raw.Count > BackPageLines;
-            if (_hasMoreAfter) raw.RemoveAt(raw.Count - 1);
-            _lines.AddRange(raw);
-            TrimBuffer();
-            RenderLog();
-            _logScroll?.ScrollToVerticalOffset(_logScroll.VerticalOffset);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { StatusText.Text = ex.Message; }
-        finally { if (ReferenceEquals(_loadCts, cts)) _loadCts = null; cts.Dispose(); }
+        var b64 = ToBase64(SerializeLines(lines));
+        var arg = scrollTop is string s ? $"'{s}'" : scrollTop.ToString();
+        await Web.ExecuteScriptAsync($"window.setHistoryB64('{b64}', {arg})");
+        await SendEdgeHandledAsync();
     }
 
-    private void TrimBuffer()
+    private async Task SendAppendAsync(IReadOnlyList<ReplayQuery.Line> lines)
     {
-        // 缓冲超限时丢最旧一行；搜索匹配按行号平移，避免高亮错位
-        while (_lines.Count > MaxBufferLines)
-        {
-            _lines.RemoveAt(0);
-            for (int i = 0; i < _searchMatches.Count; i++)
-                _searchMatches[i] = (_searchMatches[i].Line - 1, _searchMatches[i].Start, _searchMatches[i].Length);
-            while (_searchMatches.Count > 0 && _searchMatches[0].Line < 0) _searchMatches.RemoveAt(0);
-        }
+        var b64 = ToBase64(SerializeLines(lines));
+        await Web.ExecuteScriptAsync($"window.appendB64('{b64}')");
     }
 
-    private int VisibleLineCount() =>
-        _logScroll is { } s && s.ViewportHeight > 0
-            ? Math.Max(5, (int)(s.ViewportHeight / LineHeightPx))
-            : 30;
-
-    private void OnLogScrollChanged(object sender, ScrollChangedEventArgs e)
+    private async Task SendEdgeHandledAsync()
     {
-        if (_lines.Count == 0 || _exporting || _logScroll is null) return;
-        if (_logScroll.VerticalOffset <= 1 && _hasMoreBefore)
-            _ = PageUpAsync();
-        else if (_logScroll.VerticalOffset + _logScroll.ViewportHeight >= _logScroll.ExtentHeight - 1
-            && _hasMoreAfter)
-        {
-            _ = PageDownAsync();
-        }
+        if (!_webViewReady) return;
+        try { await Web.ExecuteScriptAsync("window.chrome.webview.postMessage({type:'edgeHandled'})"); }
+        catch { /* 页面可能在关闭中 */ }
     }
 
-    // ---------- 渲染 ----------
-
-    private void RenderLog()
+    private string SerializeLines(IReadOnlyList<ReplayQuery.Line> lines)
     {
-        if (_renderQueued) return;
-        _renderQueued = true;
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, RenderLogCore);
-    }
-
-    private void RenderLogCore()
-    {
-        _renderQueued = false;
-        EnsureMatcher();
         var stamp = StampCheck.IsChecked == true;
-        var isHex = _mapping.Config.DataLog.Format == DataLogFormat.Hex;
-        // 文本格式按 ANSI 序列渲染（与 xterm.js 实时终端同色板）；HEX 行为纯文本
-        var rendered = isHex ? null : AnsiTextRenderer.Render(_lines);
-        var doc = new System.Windows.Documents.FlowDocument
-        {
-            PagePadding = new Thickness(0),
-            PageWidth = 160000,   // 不换行：超长行横向滚动，行高恒定便于滚动联动
-        };
-        var paragraph = new System.Windows.Documents.Paragraph { Margin = new Thickness(0), LineHeight = LineHeightPx };
-        var inlines = paragraph.Inlines;
-        for (int i = 0; i < _lines.Count; i++)
-        {
-            var line = _lines[i];
-            if (i > 0) inlines.Add(new System.Windows.Documents.LineBreak());
-            if (stamp)
-                inlines.Add(new System.Windows.Documents.Run(
-                    $"[{ToLocal(line.UtcMs):yyyy-MM-dd HH:mm:ss.fff}] ") { Foreground = BrushFromHex("#6C7086") });
-            if (rendered is not null)
-                AppendAnsiRuns(inlines, i, rendered[i]);
-            else
-                AppendHighlightedText(inlines, i, line.Text);
-        }
-        doc.Blocks.Add(paragraph);
-        LogBox.Document = doc;
+        var sb = new StringBuilder();
+        foreach (var line in lines)
+            sb.Append(ReplayQuery.Format(line, stamp)).Append('\n');
+        return sb.ToString();
     }
 
-    /// <summary>搜索命中与规则高亮统一在“剥离转义后的显示文本”上计算，
-    /// 保证高亮区间与渲染字符对齐。</summary>
-    private string DisplayText(int index) =>
-        _mapping.Config.DataLog.Format == DataLogFormat.Hex
-            ? _lines[index].Text
-            : AnsiTextRenderer.Strip(_lines[index].Text);
+    private static string ToBase64(string text) =>
+        Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
 
-    /// <summary>显示行过滤：文本格式下剥离转义序列与残余控制字符后没有任何
-    /// 可见字符的行不进入正文。设备的进度刷新/清屏等控制片段保留会形成
-    /// 大片“只有时间戳的空行”，看起来像日志丢失。原始数据与导出、API 不受影响。</summary>
-    private bool IsDisplayLine(ReplayQuery.Line line)
-    {
-        if (_mapping.Config.DataLog.Format == DataLogFormat.Hex) return true;
-        var text = AnsiTextRenderer.Strip(line.Text);
-        foreach (var c in text)
-            if (c >= ' ' && c != '\u007f' && !char.IsWhiteSpace(c)) return true;
-        return false;
-    }
-
-    private IEnumerable<ReplayQuery.Line> DisplayLines(IEnumerable<ReplayQuery.Line> source)
-    {
-        foreach (var line in source)
-            if (IsDisplayLine(line)) yield return line;
-    }
-
-    /// <summary>输出一行的 ANSI 样式段，并把搜索命中区间叠加为背景色。</summary>
-    private void AppendAnsiRuns(System.Windows.Documents.InlineCollection inlines, int lineIndex, List<AnsiRun> runs)
-    {
-        (int Line, int Start, int Length) current = _searchCurrent >= 0 && _searchCurrent < _searchMatches.Count
-            ? _searchMatches[_searchCurrent] : (-1, 0, 0);
-        var spans = _searchMatches.Where(m => m.Line == lineIndex)
-            .Select(m => (m.Start, End: m.Start + m.Length, IsCurrent: (m.Line, m.Start, m.Length) == current))
-            .ToList();
-        int offset = 0;
-        foreach (var run in runs)
-        {
-            int runStart = offset, runEnd = offset + run.Text.Length;
-            var cuts = new SortedSet<int> { runStart, runEnd };
-            foreach (var (start, end, _) in spans)
-            {
-                if (start > runStart && start < runEnd) cuts.Add(start);
-                if (end > runStart && end < runEnd) cuts.Add(end);
-            }
-            var ordered = cuts.ToList();
-            for (int k = 0; k < ordered.Count - 1; k++)
-            {
-                int a = ordered[k], b = ordered[k + 1];
-                if (b <= a) continue;
-                var text = run.Text[(a - runStart)..(b - runStart)];
-                var hit = spans.FirstOrDefault(x => x.Start <= a && x.End >= b);
-                var run2 = new System.Windows.Documents.Run(text)
-                {
-                    // 显式终端默认前景：主题的隐式文本色在深底上不可见，不能依赖继承
-                    Foreground = run.Foreground is { } fg
-                        ? ForegroundBrush(fg, run.Dim)
-                        : AnsiTextRenderer.DefaultForegroundBrush,
-                    Background = hit != default
-                        ? BrushFromHex(hit.IsCurrent ? "#FFB86C" : "#FFF3A3")
-                        : run.Background is { } bg ? BrushFromHex(bg) : null,
-                    FontWeight = run.Bold ? System.Windows.FontWeights.Bold : FontWeights.Normal,
-                };
-                if (run.Underline)
-                    run2.TextDecorations = System.Windows.TextDecorations.Underline;
-                inlines.Add(run2);
-            }
-            offset = runEnd;
-        }
-    }
-
-    private static readonly Dictionary<string, SolidColorBrush> ForegroundCache = new();
-
-    /// <summary>前景色（含暗淡透明度），与终端主题前景一致。</summary>
-    private static SolidColorBrush ForegroundBrush(string hex, bool dim)
-    {
-        var key = dim ? hex + ":dim" : hex;
-        if (ForegroundCache.TryGetValue(key, out var cached)) return cached;
-        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-        if (dim) brush.Opacity = 0.55;
-        brush.Freeze();
-        ForegroundCache[key] = brush;
-        return brush;
-    }
-
-    /// <summary>按异常规则与搜索命中把一行拆成带背景色的 Run 序列。
-    /// 优先级：当前搜索命中 > 其他搜索命中 > 异常规则。</summary>
-    private void AppendHighlightedText(System.Windows.Documents.InlineCollection inlines, int lineIndex, string text)
-    {
-        if (text.Length == 0) return;
-        // ruleIdx：命中的规则序号（+1，0 表示无），逐规则使用各自颜色；
-        // searchLevel：2 搜索命中、3 当前搜索命中，优先级高于规则色。
-        var ruleIdx = new byte[text.Length];
-        var ruleColors = new List<string>();
-        var searchLevel = new byte[text.Length];
-        if (_matcher is not null)
-        {
-            var display = _mapping.Config.DataLog.Format == DataLogFormat.Hex
-                ? text : AnsiTextRenderer.Strip(text);
-            foreach (var (start, end, rule) in _matcher.Matches(display))
-            {
-                var idx = ruleColors.FindIndex(c => c == rule.Color);
-                if (idx < 0)
-                {
-                    ruleColors.Add(rule.Color);
-                    idx = ruleColors.Count - 1;
-                }
-                for (int i = start; i < Math.Min(end, text.Length); i++)
-                    if (ruleIdx[i] == 0) ruleIdx[i] = (byte)(idx + 1);
-            }
-        }
-        (int Line, int Start, int Length) current = _searchCurrent >= 0 && _searchCurrent < _searchMatches.Count
-            ? _searchMatches[_searchCurrent] : (-1, 0, 0);
-        foreach (var (line, start, length) in _searchMatches)
-        {
-            if (line != lineIndex) continue;
-            var level = (line, start, length) == current ? (byte)3 : (byte)2;
-            for (int i = start; i < Math.Min(start + length, text.Length); i++)
-                searchLevel[i] = Math.Max(searchLevel[i], level);
-        }
-        int runStart = 0;
-        Brush? BackgroundFor(int i) => searchLevel[i] switch
-        {
-            3 => BrushFromHex("#FFB86C"),
-            2 => BrushFromHex("#FFF3A3"),
-            _ => ruleIdx[i] > 0 ? BrushFromHex(ruleColors[ruleIdx[i] - 1]) : null,
-        };
-        for (int i = 1; i <= text.Length; i++)
-        {
-            if (i < text.Length && searchLevel[i] == searchLevel[runStart] && ruleIdx[i] == ruleIdx[runStart]) continue;
-            inlines.Add(new System.Windows.Documents.Run(text[runStart..i])
-            {
-                Foreground = AnsiTextRenderer.DefaultForegroundBrush,
-                Background = BackgroundFor(runStart),
-            });
-            runStart = i;
-        }
-    }
-
-    private static readonly Dictionary<string, SolidColorBrush> BrushCache = new();
-
-    private static SolidColorBrush BrushFromHex(string hex)
-    {
-        if (BrushCache.TryGetValue(hex, out var cached)) return cached;
-        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-        brush.Freeze();
-        BrushCache[hex] = brush;
-        return brush;
-    }
-
-    // ---------- 异常规则 ----------
-
-    private void EnsureMatcher()
-    {
-        var rules = AppServices.Settings.General.ReplayRules;
-        var fingerprint = string.Join("|", rules.Select(r =>
-            $"{r.Pattern}\u0001{r.IsRegex}\u0001{r.Enabled}\u0001{r.Color}"));
-        if (fingerprint == _rulesFingerprint && _matcher is not null) return;
-        _rulesFingerprint = fingerprint;
-        _matcher = ReplayRuleMatcher.Create(rules, (invalid, _) =>
-            StatusText.Text = $"无效正则已跳过：{invalid.Pattern}");
-    }
+    // ---------- 工具栏 ----------
 
     private void OnRulesClick(object sender, RoutedEventArgs e) => ReplayRulesWindow.ShowDialog(this);
 
-    private async void OnRulesChanged()
+    private void OnFindOpenClick(object sender, RoutedEventArgs e) => _ = OpenTerminalFindAsync();
+
+    private async Task OpenTerminalFindAsync()
     {
-        // 规则修改后：重建匹配器并重绘正文高亮
-        _rulesFingerprint = "";
-        RenderLog();
+        if (!_webViewReady) return;
+        try { await Web.ExecuteScriptAsync("window.openTerminalFind()"); } catch { }
     }
 
-    // ---------- 搜索（悬浮查找栏，交互与串口终端一致） ----------
-
-    private void OnFindOpenClick(object sender, RoutedEventArgs e) => OpenFindBar();
-
-    private void OpenFindBar()
+    private void OnStampChanged(object sender, RoutedEventArgs e)
     {
-        FindBar.Visibility = Visibility.Visible;
-        var selected = LogBox.Selection.Text;
-        if (!string.IsNullOrEmpty(selected) && !selected.Contains('\n') && selected.Length <= 200)
-            FindBox.Text = selected;
-        FindBox.Focus();
-        FindBox.SelectAll();
-        _ = RestartSearchAsync();
-    }
-
-    private void OnFindCloseClick(object sender, RoutedEventArgs e) => CloseFindBar();
-
-    private void CloseFindBar()
-    {
-        FindBar.Visibility = Visibility.Collapsed;
-        ClearSearch();
-        LogBox.Focus();
-    }
-
-    private void OnFindPrevClick(object sender, RoutedEventArgs e) => _ = SearchPrevAsync();
-    private void OnFindNextClick(object sender, RoutedEventArgs e) => _ = SearchNextAsync();
-
-    private void OnFindKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-        {
-            if (e.KeyboardDevice.Modifiers.HasFlag(ModifierKeys.Shift)) _ = SearchPrevAsync();
-            else _ = SearchNextAsync();
-            e.Handled = true;
-        }
-        else if (e.Key == Key.Escape)
-        {
-            CloseFindBar();
-            e.Handled = true;
-        }
-    }
-
-    private void OnFindTextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        // 输入防抖：停顿 500ms 后重新统计（占位“…”，与终端查找栏一致）
-        _searchDebounce.Stop();
-        _searchDebounce.Start();
+        if (!_webViewReady || _history.Count == 0) return;
+        _ = SendSetHistoryAsync(_history, "top");
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -639,253 +398,17 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            OpenFindBar();
-            e.Handled = true;
-        }
-        else if (key == Key.F3)
-        {
-            if (FindBar.Visibility != Visibility.Visible) OpenFindBar();
-            else if (e.KeyboardDevice.Modifiers.HasFlag(ModifierKeys.Shift)) _ = SearchPrevAsync();
-            else _ = SearchNextAsync();
-            e.Handled = true;
-        }
-        else if (key == Key.Escape && FindBar.Visibility == Visibility.Visible)
-        {
-            CloseFindBar();
+            _ = OpenTerminalFindAsync();
             e.Handled = true;
         }
     }
-
-    private Func<string, bool>? BuildSearchPredicate()
-    {
-        var keyword = FindBox.Text;
-        if (string.IsNullOrWhiteSpace(keyword)) return null;
-        return text => text.Contains(keyword, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void ClearSearch()
-    {
-        _searchMatches.Clear();
-        _searchCurrent = -1;
-        _searchTotal = -1;
-        _searchPosTime = long.MinValue;
-        _searchPosStart = 0;
-        _searchWrapped = false;
-        FindCount.Text = "0/0";
-        RenderLog();
-    }
-
-    /// <summary>关键词变化：重置匹配序列并后台统计全部有效历史的命中次数
-    /// （统计期间计数显示“…”；行为与串口终端查找栏一致：忽略大小写的子串匹配）。</summary>
-    private async Task RestartSearchAsync()
-    {
-        _searchCountCts?.Cancel();
-        _searchMatches.Clear();
-        _searchCurrent = -1;
-        _searchTotal = -1;
-        _searchPosTime = long.MinValue;
-        _searchPosStart = 0;
-        _searchWrapped = false;
-        _searchPredicate = BuildSearchPredicate();
-        if (_searchPredicate is null) { FindCount.Text = "0/0"; RenderLog(); return; }
-        RenderLog();
-        var cts = new CancellationTokenSource();
-        _searchCountCts = cts;
-        FindCount.Text = "…";
-        try
-        {
-            var (start, end) = (_first, _last);
-            var keyword = FindBox.Text;
-            var predicate = _searchPredicate;
-            var isHex = _mapping.Config.DataLog.Format == DataLogFormat.Hex;
-            var total = await Task.Run(() =>
-            {
-                int count = 0;
-                foreach (var line in ReplayQuery.Read(_mapping, start, end, cts.Token))
-                {
-                    var text = isHex ? line.Text : AnsiTextRenderer.Strip(line.Text);
-                    if (!predicate(text)) continue;
-                    var at = 0;
-                    while ((at = text.IndexOf(keyword, at, StringComparison.OrdinalIgnoreCase)) >= 0)
-                    {
-                        count++;
-                        at += Math.Max(1, keyword.Length);
-                    }
-                }
-                return count;
-            }, cts.Token);
-            if (cts.IsCancellationRequested) return;
-            _searchTotal = total;
-            UpdateSearchCountText();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { StatusText.Text = "搜索统计失败：" + ex.Message; }
-        finally { if (ReferenceEquals(_searchCountCts, cts)) _searchCountCts = null; cts.Dispose(); }
-    }
-
-    private void UpdateSearchCountText()
-    {
-        if (_searchTotal < 0) { FindCount.Text = "…"; return; }
-        if (_searchTotal == 0) { FindCount.Text = "0/0"; return; }
-        if (_searchCurrent >= 0 && _searchCurrent < _searchMatches.Count)
-            FindCount.Text = $"{_searchCurrent + 1}/{_searchTotal}";
-        else
-            FindCount.Text = $"0/{_searchTotal}";
-    }
-
-    /// <summary>下一处：先在缓冲内找；耗尽则按页向下加载直到命中或到达末尾；
-    /// 到末尾仍未命中则跳回历史起点环绕一次。</summary>
-    private async Task SearchNextAsync()
-    {
-        if (_lines.Count == 0 || _exporting) return;
-        if (_searchPredicate is null)
-        {
-            _searchPredicate = BuildSearchPredicate();
-            if (_searchPredicate is null) return;
-        }
-        var attempts = 0;
-        // 首次“下一处”从当前可视首行开始；后续从上一命中之后继续
-        if (_searchPosTime == long.MinValue && _lines.Count > 0)
-        {
-            var topIdx = (int)Math.Clamp((_logScroll?.VerticalOffset ?? 0) / LineHeightPx, 0, _lines.Count - 1);
-            _searchPosTime = _lines[topIdx].UtcMs - 1;
-            _searchPosStart = -1;
-        }
-        while (true)
-        {
-            RecomputeSearchMatches();
-            var idx = _searchMatches.FindIndex(m =>
-                _lines[m.Line].UtcMs > _searchPosTime ||
-                (_lines[m.Line].UtcMs == _searchPosTime && m.Start > _searchPosStart));
-            if (idx >= 0)
-            {
-                _searchCurrent = idx;
-                _searchWrapped = false;
-                UpdateSearchCountText();
-                await JumpToMatchAsync(_searchMatches[idx].Line);
-                return;
-            }
-            if (!_hasMoreAfter)
-            {
-                if (_searchWrapped || _first <= 0)
-                {
-                    StatusText.Text = _searchWrapped ? "已环绕搜索，未找到更多匹配" : "未找到匹配日志";
-                    return;
-                }
-                _searchWrapped = true;   // 环绕：跳到历史起点重新向后搜
-                _searchPosTime = long.MinValue;
-                _searchPosStart = -1;
-                await JumpToTimeAsync(_first);
-                continue;
-            }
-            if (++attempts > MaxSearchPages) { StatusText.Text = "匹配过多，已停止向下搜索"; return; }
-            await PageDownAsync();
-        }
-    }
-
-    private async Task SearchPrevAsync()
-    {
-        if (_lines.Count == 0 || _exporting) return;
-        if (_searchPredicate is null)
-        {
-            _searchPredicate = BuildSearchPredicate();
-            if (_searchPredicate is null) return;
-        }
-        var attempts = 0;
-        // 首次“上一处”从当前可视末行向前；后续从上一命中之前继续
-        if (_searchPosTime == long.MinValue && _lines.Count > 0)
-        {
-            var bottomIdx = (int)Math.Clamp((_logScroll?.VerticalOffset ?? 0) / LineHeightPx + VisibleLineCount() - 1,
-                0, _lines.Count - 1);
-            _searchPosTime = _lines[bottomIdx].UtcMs + 1;
-            _searchPosStart = int.MaxValue;
-        }
-        while (true)
-        {
-            RecomputeSearchMatches();
-            for (int i = _searchMatches.Count - 1; i >= 0; i--)
-            {
-                var m = _searchMatches[i];
-                var time = _lines[m.Line].UtcMs;
-                if (time > _searchPosTime || (time == _searchPosTime && m.Start >= _searchPosStart))
-                    continue;
-                _searchCurrent = i;
-                _searchWrapped = false;
-                UpdateSearchCountText();
-                await JumpToMatchAsync(m.Line);
-                return;
-            }
-            if (!_hasMoreBefore)
-            {
-                if (_searchWrapped || _last <= 0)
-                {
-                    StatusText.Text = _searchWrapped ? "已环绕搜索，未找到更多匹配" : "未找到匹配日志";
-                    return;
-                }
-                _searchWrapped = true;   // 环绕：跳到历史末尾重新向前搜
-                _searchPosTime = long.MaxValue;
-                _searchPosStart = int.MaxValue;
-                await JumpToTimeAsync(_last);
-                continue;
-            }
-            if (++attempts > MaxSearchPages) { StatusText.Text = "匹配过多，已停止向上搜索"; return; }
-            await PageUpAsync();
-        }
-    }
-
-    /// <summary>跳到缓冲内第 target 行：必要时整窗重载，正文居中并高亮当前匹配。</summary>
-    private async Task JumpToMatchAsync(int target)
-    {
-        var line = _lines[target];
-        (int Line, int Start, int Length) current = _searchCurrent >= 0 && _searchCurrent < _searchMatches.Count
-            ? _searchMatches[_searchCurrent] : (-1, 0, 0);
-        _searchPosTime = line.UtcMs;
-        _searchPosStart = current.Start;
-        if (target < VisibleLineCount() / 3 || target > _lines.Count - VisibleLineCount() / 3)
-            await JumpToTimeAsync(line.UtcMs, selectTime: line.UtcMs);
-        else
-        {
-            RenderLog();
-            _logScroll?.ScrollToVerticalOffset(target * LineHeightPx - _logScroll.ViewportHeight / 2);
-        }
-        UpdateSearchCountText();
-    }
-
-    /// <summary>在缓冲行上重新计算搜索命中区间（渲染用精确区间；按显示文本坐标）。</summary>
-    private void RecomputeSearchMatches()
-    {
-        _searchMatches.Clear();
-        if (_searchPredicate is null) return;
-        for (int i = 0; i < _lines.Count; i++)
-        {
-            var text = DisplayText(i);
-            if (!_searchPredicate(text)) continue;
-            foreach (var (start, length) in MatchSpans(text))
-                _searchMatches.Add((i, start, length));
-        }
-    }
-
-    private IEnumerable<(int Start, int Length)> MatchSpans(string text)
-    {
-        var keyword = FindBox.Text;
-        if (keyword.Length == 0) yield break;
-        var start = 0;
-        while ((start = text.IndexOf(keyword, start, StringComparison.OrdinalIgnoreCase)) >= 0)
-        {
-            yield return (start, keyword.Length);
-            start += keyword.Length;
-        }
-    }
-
-
-    private void OnStampChanged(object sender, RoutedEventArgs e) => RenderLog();
 
     // ---------- 导出 ----------
 
     private async void OnExportClick(object sender, RoutedEventArgs e)
     {
         if (_first <= 0 || _exporting) return;
-        var dialog = new ReplayExportDialog(_first, _last, _lines.Count) { Owner = this };
+        var dialog = new ReplayExportDialog(_first, _last, _history.Count) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         var start = dialog.RangeStart;
         var end = dialog.RangeEnd;
@@ -904,7 +427,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _exportCts = new CancellationTokenSource();
         var ct = _exportCts.Token;
         var exported = 0;
-        var buffer = _lines.ToList();
+        var buffer = _history.ToList();
         try
         {
             await Task.Run(() =>
@@ -957,5 +480,25 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         }
         return sb.ToString().Trim();
     }
-}
 
+    // ---------- 自绘标题栏 ----------
+
+    private void OnTitleBarMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2) { ToggleMaximize(); return; }
+        if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            try { DragMove(); } catch (InvalidOperationException) { /* 已在拖动中 */ }
+        }
+    }
+
+    private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void OnMaximizeClick(object sender, RoutedEventArgs e) => ToggleMaximize();
+    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    private void ToggleMaximize()
+    {
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        MaxRestoreButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
+    }
+}
