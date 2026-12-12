@@ -100,11 +100,9 @@
             </Grid>
         </Border>
 
-        <!-- 顶部工具栏：异常规则 / 导出 / 时间戳 / 搜索入口 -->
+        <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口 -->
         <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
             <StackPanel Orientation="Horizontal">
-                <ui:Button Content="异常规则" Click="OnRulesClick"
-                        ToolTip="管理异常关键字规则（字符串 / 正则、启停、颜色）" />
                 <ui:Button x:Name="ExportButton" Content="导出" Click="OnExportClick"
                         ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
                 <ui:Button x:Name="ExportCancelButton" Content="取消导出"

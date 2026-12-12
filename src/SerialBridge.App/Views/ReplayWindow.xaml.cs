@@ -377,8 +377,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // ---------- 工具栏 ----------
 
-    private void OnRulesClick(object sender, RoutedEventArgs e) => ReplayRulesWindow.ShowDialog(this);
-
     private void OnFindOpenClick(object sender, RoutedEventArgs e) => _ = OpenTerminalFindAsync();
 
     private async Task OpenTerminalFindAsync()

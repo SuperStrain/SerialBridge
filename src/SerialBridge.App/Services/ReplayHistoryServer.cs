@@ -128,7 +128,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             });
             return;
         }
-        if (path is not ("/api/v1/history/read" or "/api/v1/history/search" or "/api/v1/history/events"))
+                if (path is not ("/api/v1/history/read" or "/api/v1/history/search"))
         { await Json(new { error = "not_found" }, 404); return; }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
             start < -62135596800000L || end > 253402300799999L)
@@ -148,12 +148,6 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             match = BuildKeywordMatch(keyword, useRegex, caseSensitive);
             if (match is null) { await Json(new { error = "invalid_regex" }, 400); return; }
         }
-        ReplayRuleMatcher? eventsMatcher = null;
-        if (path.EndsWith("/events"))
-        {
-            eventsMatcher = ReplayRuleMatcher.Create(AppServices.Settings.General.ReplayRules.Where(r => r.Enabled));
-            if (eventsMatcher is null) { await Json(new { records = Array.Empty<object>(), next_offset = (long?)null, truncated = false }); return; }
-        }
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         request.CancelAfter(TimeSpan.FromSeconds(30));
         var lines = new List<object>();
@@ -164,18 +158,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token))
             {
-                bool hit;
-                string? ruleName = null;
-                if (path.EndsWith("/events"))
-                {
-                    ruleName = eventsMatcher!.FirstMatch(line.Text)?.Pattern;
-                    hit = ruleName is not null;
-                }
-                else if (path.EndsWith("/search"))
-                {
-                    hit = match!(line.Text);
-                }
-                else hit = true;   // /read 不过滤
+                bool hit = path.EndsWith("/search") ? match!(line.Text) : true;   // /read 不过滤
                 if (!hit) continue;
                 if (matched++ < skip) continue;
                 var size = Encoding.UTF8.GetByteCount(line.Text);
@@ -185,7 +168,6 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                     utc_ms = line.UtcMs,
                     text = line.Text,
                     text_with_timestamp = withTimestamp ? ReplayQuery.Format(line, true) : (string?)null,
-                    rule = ruleName,
                 });
                 bytes += size;
             }
@@ -215,7 +197,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 var regex = new Regex(keyword,
                     caseSensitive ? RegexOptions.CultureInvariant : RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-                    ReplayRuleMatcher.RegexTimeout);
+                    TimeSpan.FromMilliseconds(200));
                 return text => { try { return regex.IsMatch(text); } catch (RegexMatchTimeoutException) { return false; } };
             }
             catch (Exception ex) when (ex is ArgumentException or RegexParseException)

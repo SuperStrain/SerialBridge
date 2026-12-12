@@ -24,7 +24,7 @@ def main():
     p.add_argument("--https", action="store_true")
     p.add_argument("--mapping-port", type=int)
     p.add_argument("--mapping-id")
-    p.add_argument("action", choices=["list", "range", "read", "search", "events"])
+    p.add_argument("action", choices=["list", "range", "read", "search"])
     p.add_argument("--start")
     p.add_argument("--end")
     p.add_argument("--last")

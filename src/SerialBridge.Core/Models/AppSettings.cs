@@ -1,23 +1,5 @@
 namespace SerialBridge.Core.Models;
 
-/// <summary>一条异常关键字规则（全局共用，随设置持久化）。</summary>
-public sealed class ReplayRule
-{
-    /// <summary>匹配内容：普通字符串或正则表达式。</summary>
-    public string Pattern { get; set; } = "";
-
-    /// <summary>true = 按 .NET 正则匹配；false = 普通字符串包含。</summary>
-    public bool IsRegex { get; set; }
-
-    /// <summary>禁用的规则不参与匹配，但仍保留配置。</summary>
-    public bool Enabled { get; set; } = true;
-
-    /// <summary>正文高亮与时间轴标记颜色（#RRGGBB）。</summary>
-    public string Color { get; set; } = "#F38BA8";
-
-    public ReplayRule Clone() => new() { Pattern = Pattern, IsRegex = IsRegex, Enabled = Enabled, Color = Color };
-}
-
 /// <summary>软件全局设置（与映射配置一同持久化）。</summary>
 public sealed class GeneralSettings
 {
@@ -50,21 +32,6 @@ public sealed class GeneralSettings
     /// 显式启用后监听所有网卡，仍必须携带令牌认证。</summary>
     public bool ReplayApiRemote { get; set; }
 
-    /// <summary>旧版逗号分隔异常关键字，仅用于向 ReplayRules 迁移。</summary>
-    public string ReplayKeywords { get; set; } = "";
-
-    /// <summary>异常关键字规则（全局共用）。</summary>
-    public List<ReplayRule> ReplayRules { get; set; } = CreateDefaultReplayRules();
-
-    public static List<ReplayRule> CreateDefaultReplayRules() =>
-    [
-        new() { Pattern = "ERROR", Color = "#F38BA8" },
-        new() { Pattern = "WARN", Color = "#F9E2AF" },
-        new() { Pattern = "Kernel panic", Color = "#F38BA8" },
-        new() { Pattern = "failed", Color = "#FAB387" },
-        new() { Pattern = "OOM", Color = "#F5C2E7" },
-        new() { Pattern = "Segmentation fault", Color = "#F38BA8" },
-    ];
 }
 
 /// <summary>A globally blocked remote IPv4 host.</summary>
