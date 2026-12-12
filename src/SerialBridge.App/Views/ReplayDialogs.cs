@@ -18,14 +18,14 @@ public enum ExportScope
 public sealed class ReplayExportDialog : Window
 {
     private readonly ComboBox _scope = new() { Width = 320 };
-    private readonly ComboBox _startDate = new() { Width = 104 };
-    private readonly ComboBox _startHour = new() { Width = 52 };
-    private readonly ComboBox _startMinute = new() { Width = 52 };
-    private readonly ComboBox _startSecond = new() { Width = 52 };
-    private readonly ComboBox _endDate = new() { Width = 104 };
-    private readonly ComboBox _endHour = new() { Width = 52 };
-    private readonly ComboBox _endMinute = new() { Width = 52 };
-    private readonly ComboBox _endSecond = new() { Width = 52 };
+    private readonly ComboBox _startDate = new() { Width = 128 };
+    private readonly ComboBox _startHour = new() { Width = 66 };
+    private readonly ComboBox _startMinute = new() { Width = 66 };
+    private readonly ComboBox _startSecond = new() { Width = 66 };
+    private readonly ComboBox _endDate = new() { Width = 128 };
+    private readonly ComboBox _endHour = new() { Width = 66 };
+    private readonly ComboBox _endMinute = new() { Width = 66 };
+    private readonly ComboBox _endSecond = new() { Width = 66 };
     private readonly CheckBox _stamp = new() { Content = "包含时间戳（完整日期、时分秒及毫秒）", IsChecked = true };
     private readonly StackPanel _startRow, _endRow;
     private readonly TextBlock _hint;
@@ -39,7 +39,7 @@ public sealed class ReplayExportDialog : Window
     {
         _first = first; _last = last; _loadedLines = loadedLines;
         Title = "导出日志";
-        Width = 470;
+        Width = 560;
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ResizeMode = ResizeMode.NoResize;
