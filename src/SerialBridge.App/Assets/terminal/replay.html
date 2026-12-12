@@ -267,6 +267,13 @@
   window.setLoading = function (v) { loading = v; };
   const viewport = term.element.querySelector('.xterm-viewport');
   let edgePostPending = false;
+  // 视口接近底部 = 用户想看最新：宿主据此连续补齐到数据末尾；滚离即取消
+  let bottomIntent = false;
+  function isNearBottom() {
+    if (!viewport) return false;
+    return viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 80;
+  }
+  window.bottomIntent = function () { return bottomIntent; };
   const checkEdges = () => {
     if (loading || edgePostPending || !viewport) return;
     if (viewport.scrollTop <= 0) {
@@ -278,6 +285,7 @@
     }
   };
   viewport?.addEventListener('scroll', () => {
+    bottomIntent = isNearBottom();
     postViewportTime(false);
     if (!edgePostPending) checkEdges();
   }, { passive: true });
@@ -285,6 +293,12 @@
   window.chrome.webview?.addEventListener?.('message', e => {
     if (e.data && e.data.type === 'edgeHandled') edgePostPending = false;
   });
+  // 补齐加载完成后由宿主调用：用户拖到底部的意图就是看最新，把视口带到真正的底部
+  window.scrollToEnd = function () {
+    term.scrollToBottom();
+    bottomIntent = true;
+    postViewportTime(true);
+  };
 
   // 历史内容（base64 承载 UTF-8 文本，含设备原始 ANSI 序列）
   function decodeB64(b64) {

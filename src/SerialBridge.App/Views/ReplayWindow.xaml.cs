@@ -197,6 +197,10 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             }
             _last = range.Latest.Value;
             if (_first == 0 || range.Earliest.Value < _first) _first = range.Earliest.Value;
+            // 已到过数据末尾后又来了新日志：重新允许贴底补齐（下一次滚动到
+            // 底部时即可追上），仍然不自动滚动
+            if (!_hasMoreNewer && _history.Count > 0 && _history[^1].UtcMs < _last)
+                _hasMoreNewer = true;
             _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
             if (DateTime.UtcNow >= _nextGapsRefresh)
@@ -312,69 +316,99 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async Task LoadOlderAsync()
     {
-        if (!_webViewReady || _loadingChunk || _history.Count == 0 || !_hasMoreOlder) return;
+        if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
         _loadingChunk = true;
         try
         {
-            var remaining = MaxHistoryLines - _history.Count;
-            if (remaining <= 0)
+            if (_hasMoreOlder)
             {
-                StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行），可缩小时间范围后导出查看";
-                SendEdgeHandled();
-                return;
+                var remaining = MaxHistoryLines - _history.Count;
+                if (remaining <= 0)
+                {
+                    StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行），可缩小时间范围后导出查看";
+                    return;
+                }
+                var take = Math.Min(ChunkLines, remaining);
+                var older = await Task.Run(() =>
+                    ReplayQuery.ReadLastLines(_mapping, _history[0].UtcMs, take));
+                if (older.Count == 0)
+                {
+                    _hasMoreOlder = false;
+                }
+                else
+                {
+                    var added = older.Count;
+                    _history.InsertRange(0, older);
+                    if (_history.Count > MaxHistoryLines)
+                    {
+                        // 超上限时丢最旧的已加载行（较少发生：仅当加载区起点本不在最早）
+                        var drop = _history.Count - MaxHistoryLines;
+                        _history.RemoveRange(0, drop);
+                        added = Math.Max(0, added - drop);
+                    }
+                    // 前插后整体重设，并把视口恢复到原先的首行（现在位于第 added 行）
+                    await SendSetHistoryAsync(_history, added);
+                }
             }
-            var take = Math.Min(ChunkLines, remaining);
-            var older = await Task.Run(() =>
-                ReplayQuery.ReadLastLines(_mapping, _history[0].UtcMs, take));
-            if (older.Count == 0)
-            {
-                _hasMoreOlder = false;
-                SendEdgeHandled();
-                return;
-            }
-            var added = older.Count;
-            _history.InsertRange(0, older);
-            if (_history.Count > MaxHistoryLines)
-            {
-                // 超上限时丢最旧的已加载行（较少发生：仅当加载区起点本不在最早）
-                var drop = _history.Count - MaxHistoryLines;
-                _history.RemoveRange(0, drop);
-                added = Math.Max(0, added - drop);
-            }
-            // 前插后整体重设，并把视口恢复到原先的首行（现在位于第 added 行）
-            await SendSetHistoryAsync(_history, added);
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
-        finally { _loadingChunk = false; }
+        finally
+        {
+            _loadingChunk = false;
+            SendEdgeHandled();   // 页面贴顶挂起一个待回执，务必应答，否则翻页永久卡死
+        }
     }
 
+    // 用户滚动到最底部 = 想看最新：连续补齐后续分片直到数据末尾（用户滚离
+    // 底部立即停止，绝不移动用户已定位的视口）；补齐完成后视口仍贴底才跳到
+    // 真正的底部——这是完成"拖到底部"的手动意图，不是自动跟随。
     private async Task LoadNewerAsync()
     {
-        if (!_webViewReady || _loadingChunk || _history.Count == 0 || !_hasMoreNewer) return;
+        if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
         _loadingChunk = true;
         try
         {
-            var remaining = MaxHistoryLines - _history.Count;
-            if (remaining <= 0)
+            var cascaded = false;
+            while (_hasMoreNewer && await BottomIntentAsync())
             {
-                StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行）";
-                SendEdgeHandled();
-                return;
+                var remaining = MaxHistoryLines - _history.Count;
+                if (remaining <= 0)
+                {
+                    StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行）";
+                    return;
+                }
+                var take = Math.Min(ChunkLines, remaining);
+                var newer = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
+                    .Skip(_history.Count).Take(take).ToList());
+                if (newer.Count == 0)
+                {
+                    _hasMoreNewer = false;
+                    break;
+                }
+                _history.AddRange(newer);
+                await SendAppendAsync(newer);
+                cascaded = true;
             }
-            var take = Math.Min(ChunkLines, remaining);
-            var newer = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
-                .Skip(_history.Count).Take(take).ToList());
-            if (newer.Count == 0)
+            if (cascaded && !await BottomIntentAsync())
+                return;   // 用户中途滚走了：保持其定位，不移动视口
+            if (cascaded)
             {
-                _hasMoreNewer = false;
-                SendEdgeHandled();
-                return;
+                try { await Web.ExecuteScriptAsync("window.scrollToEnd()"); } catch { }
             }
-            _history.AddRange(newer);
-            await SendAppendAsync(newer);
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
-        finally { _loadingChunk = false; }
+        finally
+        {
+            _loadingChunk = false;
+            SendEdgeHandled();   // 页面贴底挂起一个待回执，务必应答，否则翻页永久卡死
+        }
+    }
+
+    private async Task<bool> BottomIntentAsync()
+    {
+        if (!_webViewReady) return false;
+        try { return (await Web.ExecuteScriptAsync("window.bottomIntent()")).Trim() == "true"; }
+        catch { return false; }
     }
 
     // ---------- 与页面的桥接 ----------
@@ -385,7 +419,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var times = System.Text.Json.JsonSerializer.Serialize(lines.Select(l => l.UtcMs));
         var arg = scrollTop is string s ? $"'{s}'" : scrollTop.ToString();
         await Web.ExecuteScriptAsync($"window.setHistoryB64('{b64}', {arg}, {times})");
-        SendEdgeHandled();
     }
 
     private async Task SendAppendAsync(IReadOnlyList<ReplayQuery.Line> lines)
