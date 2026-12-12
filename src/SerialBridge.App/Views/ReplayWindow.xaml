@@ -103,9 +103,8 @@
         <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口（右对齐） -->
         <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                <CheckBox x:Name="StampCheck" Style="{StaticResource ToolCheck}" Content="显示时间戳"
-                          Checked="OnStampChanged" Unchecked="OnStampChanged" Margin="0,0,6,0"
-                          ToolTip="正文行首显示本地时间（默认不显示，勾选后显示；导出时另有选择）" />
+                <ToggleButton x:Name="StampCheck" Content="时间戳" Click="OnStampChanged" Margin="0,0,6,0"
+                          ToolTip="时间戳开关：勾选后正文行首显示时间（默认不显示；导出时另有选择）" />
                 <ui:Button Content="搜索" Click="OnFindOpenClick"
                         ToolTip="搜索日志（Ctrl+F）" Margin="0,0,6,0" />
                 <ui:Button x:Name="ExportButton" Content="导出" Click="OnExportClick"
