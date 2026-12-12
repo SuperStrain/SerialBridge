@@ -260,7 +260,7 @@
   new ResizeObserver(() => {
     try { fitAddon.fit(); } catch (e) { /* 容器为 0 尺寸时忽略 */ }
   }).observe(document.getElementById('term'));
-  term.onResize(() => refreshFind(false));
+  term.onResize(() => { refreshFind(false); postViewportTime(true); });
 
   // 滚动到上下边缘时通知宿主加载更多历史（宿主以 setLoading 防重入）
   let loading = false;
@@ -278,9 +278,11 @@
     }
   };
   viewport?.addEventListener('scroll', () => {
+    postViewportTime(false);
     if (!edgePostPending) checkEdges();
   }, { passive: true });
-  window.addEventListener('message', e => {
+  // 宿主回执经 PostWebMessageAsJson 派发在 window.chrome.webview 上（不是 window）
+  window.chrome.webview?.addEventListener?.('message', e => {
     if (e.data && e.data.type === 'edgeHandled') edgePostPending = false;
   });
 
@@ -292,6 +294,9 @@
     return new TextDecoder().decode(bytes);
   }
 
+  // 每个逻辑行的 UTC 时间（宿主随内容一并发来），用于状态栏“当前定位”
+  let lineTimes = [];
+
   // 去掉行首时间戳前缀（新旧两种格式），得到纯内容用于跨状态锚定
   function stripStampPrefix(t) {
     return t
@@ -300,7 +305,8 @@
   }
 
   // 整体重设：scrollTop = 'keep'（按内容锚定保持视口）| 'top' | 'bottom' | 行号
-  window.setHistoryB64 = function (b64, scrollTop) {
+  window.setHistoryB64 = function (b64, scrollTop, times) {
+    lineTimes = Array.isArray(times) ? times : [];
     const buffer = term.buffer.active;
     let anchorRow = -1, anchorText = '';
     if (scrollTop === 'keep') {
@@ -335,17 +341,51 @@
       else if (typeof scrollTop === 'number') term.scrollToLine(scrollTop);
       else term.scrollToBottom();
       refreshFind(false);
+      postViewportTime(true);
     });
   };
 
   // 在已有内容末尾追加（xterm 保持当前视口位置）
-  window.appendB64 = function (b64) {
+  window.appendB64 = function (b64, times) {
+    if (Array.isArray(times)) lineTimes = lineTimes.concat(times);
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
     term.write(text, () => {
       refreshFind(false);
+      postViewportTime(true);
       window.chrome.webview.postMessage({ type: 'edgeHandled' });
     });
   };
+
+  // 状态栏“当前定位”：把视口首行换算成逻辑行号，再查宿主发来的时间表
+  // 上报（节流；换行折叠的续行向上归并到逻辑行首）。
+  let lastViewportPost = 0;
+  function firstVisibleLogicalIndex() {
+    const b = term.buffer.active;
+    let row = b.viewportY;
+    if (!b.getLine(row)) return -1;
+    while (row > 0) {
+      const prev = b.getLine(row - 1);
+      if (!prev || !prev.isWrapped) break;
+      row--;
+    }
+    let idx = 0;
+    for (let i = 0; i < row; i++) {
+      const l = b.getLine(i);
+      if (l && !l.isWrapped) idx++;
+    }
+    return idx;
+  }
+  function postViewportTime(force) {
+    const now = Date.now();
+    if (!force && now - lastViewportPost < 150) return;
+    lastViewportPost = now;
+    let utc = null;
+    if (lineTimes.length) {
+      const idx = firstVisibleLogicalIndex();
+      if (idx >= 0) utc = lineTimes[Math.min(idx, lineTimes.length - 1)];
+    }
+    window.chrome.webview.postMessage({ type: 'viewportTime', utcMs: utc });
+  }
 
   window.chrome.webview.postMessage({ type: 'ready' });
 </script>

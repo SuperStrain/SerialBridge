@@ -42,6 +42,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private bool _hasMoreOlder, _hasMoreNewer;
     private bool _loadingChunk;
     private bool _webViewReady;
+    private long? _viewportUtcMs;                     // 页面回报的视口首行时间（状态栏“定位”）
 
     private CancellationTokenSource? _exportCts;
     private bool _exporting;
@@ -148,6 +149,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 case "loadNewer":
                     _ = LoadNewerAsync();
                     break;
+                case "viewportTime":
+                    _viewportUtcMs = root.TryGetProperty("utcMs", out var utcEl) &&
+                        utcEl.ValueKind == System.Text.Json.JsonValueKind.Number
+                        ? utcEl.GetInt64() : null;
+                    UpdateCaptureStatus();
+                    break;
                 case "pasteFind":
                     var clip = "";
                     try { if (Clipboard.ContainsText()) clip = Clipboard.GetText(); } catch { }
@@ -242,12 +249,42 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 CaptureState.DiskShortage => "记录暂停：磁盘空间不足",
                 _ => $"记录异常：{capture.StateReason}",
             };
+        var position = _viewportUtcMs is long v ? $"定位 {ToLocal(v):MM-dd HH:mm:ss}" : "";
         var range = _first > 0 && _last > 0
-            ? $"可回溯 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):HH:mm:ss}" +
-              (_gaps.Count > 0 ? $"（缺失 {_gaps.Count} 段）" : "") +
+            ? $"可回溯 {ToLocal(_first):yyyy-MM-dd HH:mm} ~ {ToLocal(_last):MM-dd HH:mm}" +
+              GapsNote() +
               (_evicted ? "（早期日志已按容量淘汰）" : "")
             : "";
-        StatusText.Text = $"{state}   {range}";
+        StatusText.Text = string.Join("   ",
+            new[] { state, position, range }.Where(p => p.Length > 0));
+        StatusText.ToolTip = StatusText.Text;   // 过长被省略号截断时可悬停看全文
+    }
+
+    // 面向用户的无记录区间提示：设备短暂静默（数十秒到几分钟）很常见，逐条罗列
+    // 反而淹没真正重要的“停机/未运行”时段。只统计 ≥10 分钟的区间数量，并附最长
+    // 区间的时间范围，直观回答“某段时间为什么没有日志”。
+    private string GapsNote()
+    {
+        const long notableMs = 10 * 60_000, visibleMs = 60_000;
+        var notable = 0;
+        var hasLongest = false;
+        long start = 0, end = 0, longest = 0;
+        foreach (var g in _gaps)
+        {
+            var span = g.EndUtcMs - g.StartUtcMs;
+            if (span < visibleMs) continue;
+            if (span > longest)
+            {
+                longest = span;
+                start = g.StartUtcMs;
+                end = g.EndUtcMs;
+                hasLongest = true;
+            }
+            if (span >= notableMs) notable++;
+        }
+        return hasLongest
+            ? $"（无记录间隙 {notable} 处 · 最长 {ToLocal(start):MM-dd HH:mm} ~ {ToLocal(end):MM-dd HH:mm}）"
+            : "";
     }
 
     private static DateTime ToLocal(long utcMs) =>
@@ -283,7 +320,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (remaining <= 0)
             {
                 StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行），可缩小时间范围后导出查看";
-                await SendEdgeHandledAsync();
+                SendEdgeHandled();
                 return;
             }
             var take = Math.Min(ChunkLines, remaining);
@@ -292,7 +329,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (older.Count == 0)
             {
                 _hasMoreOlder = false;
-                await SendEdgeHandledAsync();
+                SendEdgeHandled();
                 return;
             }
             var added = older.Count;
@@ -321,7 +358,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (remaining <= 0)
             {
                 StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行）";
-                await SendEdgeHandledAsync();
+                SendEdgeHandled();
                 return;
             }
             var take = Math.Min(ChunkLines, remaining);
@@ -330,7 +367,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (newer.Count == 0)
             {
                 _hasMoreNewer = false;
-                await SendEdgeHandledAsync();
+                SendEdgeHandled();
                 return;
             }
             _history.AddRange(newer);
@@ -345,21 +382,26 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private async Task SendSetHistoryAsync(IReadOnlyList<ReplayQuery.Line> lines, object scrollTop)
     {
         var b64 = ToBase64(SerializeLines(lines));
+        var times = System.Text.Json.JsonSerializer.Serialize(lines.Select(l => l.UtcMs));
         var arg = scrollTop is string s ? $"'{s}'" : scrollTop.ToString();
-        await Web.ExecuteScriptAsync($"window.setHistoryB64('{b64}', {arg})");
-        await SendEdgeHandledAsync();
+        await Web.ExecuteScriptAsync($"window.setHistoryB64('{b64}', {arg}, {times})");
+        SendEdgeHandled();
     }
 
     private async Task SendAppendAsync(IReadOnlyList<ReplayQuery.Line> lines)
     {
         var b64 = ToBase64(SerializeLines(lines));
-        await Web.ExecuteScriptAsync($"window.appendB64('{b64}')");
+        var times = System.Text.Json.JsonSerializer.Serialize(lines.Select(l => l.UtcMs));
+        await Web.ExecuteScriptAsync($"window.appendB64('{b64}', {times})");
     }
 
-    private async Task SendEdgeHandledAsync()
+    // 宿主→页面消息必须用 PostWebMessageAsJson；ExecuteScriptAsync 里的
+    // window.chrome.webview.postMessage 只会发回宿主，页面收不到（曾导致
+    // edgePostPending 永久卡死、回溯窗口只能翻一页）。
+    private void SendEdgeHandled()
     {
         if (!_webViewReady) return;
-        try { await Web.ExecuteScriptAsync("window.chrome.webview.postMessage({type:'edgeHandled'})"); }
+        try { Web.CoreWebView2.PostWebMessageAsJson("{\"type\":\"edgeHandled\"}"); }
         catch { /* 页面可能在关闭中 */ }
     }
 
