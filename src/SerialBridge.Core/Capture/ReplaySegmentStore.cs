@@ -277,6 +277,23 @@ public sealed class ReplaySegmentStore : IDisposable
     /// <summary>是否发生过容量淘汰（供状态栏/API 提示最早的日志已被移除）。</summary>
     public bool HasEvicted { get; private set; }
 
+    /// <summary>清理不属于任何现存映射的孤儿回溯目录（旧版本删除映射时
+    /// 不清理所留）。仅删除目录名为 32 位十六进制映射 ID 且不在 liveIds
+    /// 内的子目录，其余内容一律不碰。返回删除的目录数。</summary>
+    public static int SweepOrphanDirectories(string root, IReadOnlySet<Guid> liveIds)
+    {
+        if (!Directory.Exists(root)) return 0;
+        var removed = 0;
+        foreach (var dir in Directory.EnumerateDirectories(root))
+        {
+            var name = Path.GetFileName(dir);
+            if (!Guid.TryParseExact(name, "N", out var id) || liveIds.Contains(id)) continue;
+            try { Directory.Delete(dir, recursive: true); removed++; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return removed;
+    }
+
     /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引，恢复到空库状态。
     /// 在与写入/淘汰相同的锁内执行，映射继续记录时也可安全调用（无需先停止）。</summary>
     public void Reset()

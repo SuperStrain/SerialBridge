@@ -2,6 +2,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using SerialBridge.Core.Bridge;
+using SerialBridge.Core.Capture;
 using SerialBridge.Core.Config;
 using SerialBridge.Core.Logging;
 using SerialBridge.Core.History;
@@ -88,6 +89,28 @@ public static class AppServices
     /// <summary>
     /// 启动时恢复所有已保存的映射；其中勾选了“自动运行”且允许恢复的映射自动启动。
     /// </summary>
+    /// <summary>清理不属于任何现存映射的孤儿回溯目录（后台执行，不阻塞启动）。</summary>
+    public static void SweepOrphanReplayDirectories()
+    {
+        try
+        {
+            var liveIds = Settings.Mappings.Select(m => m.Id).ToHashSet();
+            var defaultRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SerialBridge", "captures");
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { defaultRoot };
+            foreach (var m in Settings.Mappings)
+                if (!string.IsNullOrWhiteSpace(m.DataLog.Directory))
+                    roots.Add(Path.Combine(m.DataLog.Directory, "SerialBridge-replay"));
+            foreach (var root in roots)
+            {
+                var removed = ReplaySegmentStore.SweepOrphanDirectories(root, liveIds);
+                if (removed > 0) LogX.Info($"已清理孤儿回溯目录 {removed} 个");
+            }
+        }
+        catch (Exception ex) { LogX.Warn($"孤儿回溯目录清理失败：{ex.Message}"); }
+    }
+
     public static async Task RestoreMappingsAsync()
     {
         foreach (var cfg in Settings.Mappings)

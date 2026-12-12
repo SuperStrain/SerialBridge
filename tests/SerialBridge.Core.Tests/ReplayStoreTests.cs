@@ -56,6 +56,34 @@ public sealed class ReplayStoreTests : IDisposable
     }
 
     [Fact]
+    public void SweepOrphanDirectories_RemovesOrphans_KeepsLiveAndNonGuid()
+    {
+        var root = Path.Combine(_dir, "captures");
+        var liveId = Guid.NewGuid();
+        var orphanEmpty = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        var orphanData = Path.Combine(root, Guid.NewGuid().ToString("N"), "segments");
+        var liveDir = Path.Combine(root, liveId.ToString("N"));
+        var nonGuid = Path.Combine(root, "notes");
+
+        Directory.CreateDirectory(orphanEmpty);
+        Directory.CreateDirectory(orphanData);
+        File.WriteAllText(Path.Combine(orphanData, "index.db"), "fake");
+        Directory.CreateDirectory(liveDir);
+        File.WriteAllText(Path.Combine(liveDir, "data.txt"), "keep");
+        Directory.CreateDirectory(nonGuid);
+
+        var removed = ReplaySegmentStore.SweepOrphanDirectories(
+            root, new HashSet<Guid> { liveId });
+
+        Assert.Equal(2, removed);
+        Assert.True(Directory.Exists(liveDir));
+        Assert.True(File.Exists(Path.Combine(liveDir, "data.txt")));
+        Assert.True(Directory.Exists(nonGuid));
+        Assert.False(Directory.Exists(orphanEmpty));
+        Assert.False(Directory.Exists(orphanData));
+    }
+
+    [Fact]
     public void Reset_EmptiesStore_AllowsFreshRecording_AndSurvivesReopen()
     {
         using (var store = new ReplaySegmentStore(_dir, segmentBytes: 64))
