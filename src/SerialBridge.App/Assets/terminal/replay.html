@@ -15,10 +15,13 @@
   #findText { width: 220px; border-radius: 4px; border: 1px solid #585b70;
     padding: 5px 7px; color: #fff; background: #1e1e2e; outline: none; }
   #findText:focus { border-color: #89b4fa; }
-  #findBar button { border: 1px solid #585b70; border-radius: 4px;
+  #findBar button, #jumpBottom { border: 1px solid #585b70; border-radius: 4px;
     background: #363650; color: #dcd7cf; padding: 5px 8px; cursor: pointer; }
-  #findBar button:hover { background: #4b4b68; }
+  #findBar button:hover, #jumpBottom:hover { background: #4b4b68; }
   #findCount { min-width: 52px; text-align: center; color: #bac2de; }
+  #jumpBottom { position: absolute; right: 22px; bottom: 14px; z-index: 9;
+    display: none; background: #314b79; }
+  #jumpBottom.visible { display: block; }
 </style>
 </head>
 <body>
@@ -30,6 +33,7 @@
   <button type="button" id="findNext" title="下一个 (Enter)">↓</button>
   <button type="button" id="findClose" title="关闭搜索 (Esc)">✕</button>
 </div>
+<button type="button" id="jumpBottom" title="回到底部">↓ 回到底部</button>
 <script src="xterm.js"></script>
 <script src="addon-fit.js"></script>
 <script>
@@ -286,6 +290,7 @@
   };
   viewport?.addEventListener('scroll', () => {
     bottomIntent = isNearBottom();
+    scheduleScrollStateUpdate();
     postViewportTime(false);
     if (!edgePostPending) checkEdges();
   }, { passive: true });
@@ -293,6 +298,41 @@
   window.chrome.webview?.addEventListener?.('message', e => {
     if (e.data && e.data.type === 'edgeHandled') edgePostPending = false;
   });
+
+  // “回到底部”按钮：与实时串口终端（index.html）同一套实现，行为保持一致。
+  // 点击回底后落在贴底边缘，贴底补齐逻辑会自动接手追到最新。
+  const jumpBottom = document.getElementById('jumpBottom');
+  const atBottom = () => term.buffer.active.viewportY >= term.buffer.active.baseY;
+  const updateScrollState = () => {
+    // The native scrollbar can move without fresh UART output; use both the
+    // xterm buffer position and its DOM viewport while a drag is in progress.
+    const domAboveBottom = viewport &&
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > 2;
+    jumpBottom.classList.toggle('visible', !atBottom() || !!domAboveBottom);
+  };
+  let scrollUpdatePending = false;
+  const scheduleScrollStateUpdate = () => {
+    if (scrollUpdatePending) return;
+    scrollUpdatePending = true;
+    requestAnimationFrame(() => {
+      scrollUpdatePending = false;
+      updateScrollState();
+    });
+  };
+  term.onScroll(scheduleScrollStateUpdate);
+  // Native scrollbar drag/track clicks aren't guaranteed to trigger xterm's
+  // scroll callback before the next terminal write. Listen to the viewport
+  // directly so "回到底部" also appears when the device is completely idle.
+  viewport?.addEventListener('pointerup', scheduleScrollStateUpdate);
+  viewport?.addEventListener('keyup', scheduleScrollStateUpdate);
+  term.element.addEventListener('wheel', scheduleScrollStateUpdate, { passive: true });
+  jumpBottom.addEventListener('click', () => {
+    term.scrollToBottom();
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+    term.focus();
+    scheduleScrollStateUpdate();
+  });
+  scheduleScrollStateUpdate();
   // 补齐加载完成后由宿主调用：用户拖到底部的意图就是看最新，把视口带到真正的底部
   window.scrollToEnd = function () {
     term.scrollToBottom();
