@@ -164,7 +164,10 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
 
     public string ReplayApiToken => _general.ReplayApiToken;
     public string ReplayApiInfoText =>
-        $"本机 http://127.0.0.1:{_general.ReplayApiPort}/api/v1/history/…（只读，需 Bearer 令牌）";
+        (_general.ReplayApiRemote
+            ? $"局域网 http://<本机IP>:{_general.ReplayApiPort}/api/v1/history/…（Agent 使用与设备 TCP 映射相同的主机地址）"
+            : $"本机 http://127.0.0.1:{_general.ReplayApiPort}/api/v1/history/…")
+        + "（只读，需 Bearer 令牌）";
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private bool _replayApiRemote;
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty] private string _replayApiPortText = "";
@@ -174,6 +177,7 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
         if (_synchronizingReplayApi) return;
         _general.ReplayApiRemote = value;
         AppServices.SaveSettingsSafe();
+        OnPropertyChanged(nameof(ReplayApiInfoText));
     }
 
     partial void OnReplayApiPortTextChanged(string value)

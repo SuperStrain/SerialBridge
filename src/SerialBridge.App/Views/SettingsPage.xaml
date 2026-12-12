@@ -111,7 +111,7 @@
                         <TextBlock Text="端口" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12.5" />
                         <TextBox Text="{Binding ReplayApiPortText, UpdateSourceTrigger=PropertyChanged}"
                                  Width="70" VerticalAlignment="Center" />
-                        <CheckBox Content="远程访问（默认关闭，仅本机可用）" IsChecked="{Binding ReplayApiRemote}"
+                        <CheckBox Content="局域网访问（默认开启，需 Bearer 令牌）" IsChecked="{Binding ReplayApiRemote}"
                                   VerticalAlignment="Center" Margin="16,0,0,0" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
@@ -125,7 +125,7 @@
                     </StackPanel>
                     <TextBlock FontSize="11.5" Margin="0,8,0,0" TextWrapping="Wrap"
                                Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                               Text="历史查询不占用实时串口连接名额。远程访问开启后监听所有网卡，仍必须携带令牌；原始 TCP 透传不提供加密，请通过 HTTPS 或可信加密网络访问。所有令牌一旦泄露请立即重新生成。" />
+                               Text="历史查询不占用实时串口连接名额。局域网访问开启后监听所有网卡，仍必须携带令牌；原始 TCP 透传不提供加密，请通过 HTTPS 或可信加密网络访问。所有令牌一旦泄露请立即重新生成。" />
                 </StackPanel>
             </Border>
 

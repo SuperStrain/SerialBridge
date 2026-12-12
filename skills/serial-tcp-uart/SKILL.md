@@ -113,7 +113,9 @@ Shell 模式会为每条命令生成独立随机标记，在命令前后输出�
 
 ## 历史日志回溯（无需占用实时串口）
 
-支持日志回溯的 SerialBridge 版本提供独立只读 History API。先向用户获取授权和访问令牌，通过环境变量 SERIALBRIDGE_HISTORY_TOKEN 提供，不要在命令或输出中暴露令牌。默认仅监听 Windows 主机的 127.0.0.1:8765；远程 Linux Agent 应通过已授权的加密隧道访问，不要把令牌发送至明文 LAN 地址。
+支持日志回溯的 SerialBridge 提供独立只读 History API：默认端口 8765，默认访问令牌 `sb-history-token`（与软件设置默认值一致；设置页“重新生成”后会变为随机令牌，此时用环境变量 SERIALBRIDGE_HISTORY_TOKEN 或 --token 传入新值）。默认开启局域网访问（监听所有网卡，需 Bearer 令牌）。
+
+**重要：历史日志 API 与实时设备 TCP 映射使用同一台主机地址**——能连上设备 TCP 端口（如 9001）的机器，就用同一个 IP 访问 `http://<该IP>:8765/api/v1/history/…`。明文 HTTP 仅适合可信局域网；跨公网请走 SSH/加密隧道（脚本加 --https），不要把令牌暴露给不可信网络；令牌泄露后在设置页重新生成。
 
 ```bash
 python3 serial_history.py list

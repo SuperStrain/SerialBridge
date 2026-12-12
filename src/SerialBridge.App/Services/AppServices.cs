@@ -72,7 +72,7 @@ public static class AppServices
             catch (Exception ex) { LogX.Error("局域网发现服务启动失败：" + ex.Message, ex); }
         }
         if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken))
-            Settings.General.ReplayApiToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+            Settings.General.ReplayApiToken = GeneralSettings.DefaultReplayApiToken;
         try
         {
             _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,

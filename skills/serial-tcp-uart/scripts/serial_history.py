@@ -9,6 +9,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# Default access token: mirrors SerialBridge AppSettings.DefaultReplayApiToken.
+DEFAULT_TOKEN = "sb-history-token"
+
 
 def utc_ms(value):
     parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -35,13 +38,13 @@ def main():
     p.add_argument("--no-timestamp", action="store_true",
                    help="print raw line text without a timestamp prefix")
     p.add_argument("--capture")
+    p.add_argument("--token", help=f"access token; default {DEFAULT_TOKEN} or $SERIALBRIDGE_HISTORY_TOKEN")
     p.add_argument("--max-output-bytes", type=int, default=65536)
     args = p.parse_args()
-    token = os.environ.get("SERIALBRIDGE_HISTORY_TOKEN")
-    if not token:
-        p.error("set SERIALBRIDGE_HISTORY_TOKEN")
+    token = args.token or os.environ.get("SERIALBRIDGE_HISTORY_TOKEN") or DEFAULT_TOKEN
     if not args.https and args.host not in ("127.0.0.1", "localhost", "::1"):
-        p.error("remote history requires HTTPS or a loopback encrypted tunnel")
+        print("WARNING: plaintext HTTP over LAN; use --https via an encrypted tunnel on untrusted networks",
+              file=sys.stderr)
     if args.max_output_bytes < 1:
         p.error("invalid output limit")
     params = {}
