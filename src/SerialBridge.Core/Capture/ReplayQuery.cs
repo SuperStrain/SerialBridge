@@ -99,6 +99,27 @@ public static class ReplayQuery
         finally { if (owned) store.Dispose(); }
     }
 
+    /// <summary>存在分段数据覆盖的本地日期（升序去重），供导出对话框的日期下拉使用。</summary>
+    public static IReadOnlyList<DateTime> GetDatesWithData(MappingRuntime mapping)
+    {
+        var range = GetRange(mapping);
+        if (range.Earliest is null || range.Latest is null) return [];
+        var store = Open(mapping, out var owned);
+        if (store is null) return [];
+        try
+        {
+            var days = new SortedSet<DateTime>();
+            foreach (var segment in store.GetSegments(range.Earliest.Value, range.Latest.Value))
+            {
+                var start = DateTimeOffset.FromUnixTimeMilliseconds(segment.FirstUtcMs).LocalDateTime.Date;
+                var end = DateTimeOffset.FromUnixTimeMilliseconds(segment.LastUtcMs).LocalDateTime.Date;
+                for (var day = start; day <= end; day = day.AddDays(1)) days.Add(day);
+            }
+            return [.. days];
+        }
+        finally { if (owned) store.Dispose(); }
+    }
+
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>
     /// 查询窗口从 1 分钟起成倍回扩，直到凑满行数或到达有效历史起点。
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,

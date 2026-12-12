@@ -13,13 +13,21 @@ public enum ExportScope
     Loaded,
 }
 
-/// <summary>导出选项对话框：范围（全部 / 时间范围 / 当前加载）与时间戳开关（默认包含）。</summary>
+/// <summary>导出选项对话框：范围（全部 / 时间范围 / 当前加载）与时间戳开关（默认包含）。
+/// 时间范围通过下拉选择日期与时分秒，不使用文本输入；仅“指定时间范围”下显示时间控件。</summary>
 public sealed class ReplayExportDialog : Window
 {
-    private readonly ComboBox _scope = new() { Width = 190 };
-    private readonly TextBox _start = new() { Width = 150 };
-    private readonly TextBox _end = new() { Width = 150 };
+    private readonly ComboBox _scope = new() { Width = 320 };
+    private readonly ComboBox _startDate = new() { Width = 104 };
+    private readonly ComboBox _startHour = new() { Width = 52 };
+    private readonly ComboBox _startMinute = new() { Width = 52 };
+    private readonly ComboBox _startSecond = new() { Width = 52 };
+    private readonly ComboBox _endDate = new() { Width = 104 };
+    private readonly ComboBox _endHour = new() { Width = 52 };
+    private readonly ComboBox _endMinute = new() { Width = 52 };
+    private readonly ComboBox _endSecond = new() { Width = 52 };
     private readonly CheckBox _stamp = new() { Content = "包含时间戳（完整日期、时分秒及毫秒）", IsChecked = true };
+    private readonly StackPanel _startRow, _endRow;
     private readonly TextBlock _hint;
     private readonly TextBlock _error = new() { Foreground = Brushes.IndianRed, Margin = new Thickness(0, 6, 0, 0) };
     private readonly long _first, _last;
@@ -27,11 +35,11 @@ public sealed class ReplayExportDialog : Window
 
     private long _rangeStart, _rangeEnd;
 
-    public ReplayExportDialog(long first, long last, int loadedLines)
+    public ReplayExportDialog(long first, long last, int loadedLines, IReadOnlyList<DateTime> datesWithLog)
     {
         _first = first; _last = last; _loadedLines = loadedLines;
         Title = "导出日志";
-        Width = 460;
+        Width = 470;
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ResizeMode = ResizeMode.NoResize;
@@ -46,26 +54,29 @@ public sealed class ReplayExportDialog : Window
         _scope.SelectionChanged += (_, _) => UpdateCustomEnabled();
         root.Children.Add(_scope);
 
-        var startRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 4) };
-        startRow.Children.Add(new TextBlock { Text = "开始时间：", VerticalAlignment = VerticalAlignment.Center, MinWidth = 70 });
-        startRow.Children.Add(_start);
-        var endRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        endRow.Children.Add(new TextBlock { Text = "结束时间：", VerticalAlignment = VerticalAlignment.Center, MinWidth = 70 });
-        endRow.Children.Add(_end);
-        root.Children.Add(startRow);
-        root.Children.Add(endRow);
+        // 时间控件仅在“指定时间范围”下显示；日期与时分秒均为下拉选择
+        _startRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 4) };
+        _startRow.Children.Add(new TextBlock { Text = "开始时间：", VerticalAlignment = VerticalAlignment.Center, MinWidth = 66 });
+        _startRow.Children.Add(_startDate);
+        _startRow.Children.Add(_startHour);
+        _startRow.Children.Add(_startMinute);
+        _startRow.Children.Add(_startSecond);
+        _endRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+        _endRow.Children.Add(new TextBlock { Text = "结束时间：", VerticalAlignment = VerticalAlignment.Center, MinWidth = 66 });
+        _endRow.Children.Add(_endDate);
+        _endRow.Children.Add(_endHour);
+        _endRow.Children.Add(_endMinute);
+        _endRow.Children.Add(_endSecond);
+        root.Children.Add(_startRow);
+        root.Children.Add(_endRow);
 
-        root.Children.Add(new TextBlock
-        {
-            Text = "流式导出，不占用内存；导出文件不受滚动清理影响。",
-            FontSize = 11, Foreground = Brushes.Gray, Margin = new Thickness(0, 4, 0, 0),
-        });
-        _hint = new TextBlock { FontSize = 11, Foreground = Brushes.Gray, Margin = new Thickness(0, 2, 0, 0) };
+        _hint = new TextBlock { FontSize = 11, Foreground = Brushes.Gray, Margin = new Thickness(0, 4, 0, 0) };
         root.Children.Add(_hint);
 
         _stamp.Margin = new Thickness(0, 10, 0, 0);
         root.Children.Add(_stamp);
         root.Children.Add(_error);
+        FillTimeSelectors(datesWithLog);
         UpdateCustomEnabled();
 
         var buttons = new StackPanel
@@ -85,14 +96,76 @@ public sealed class ReplayExportDialog : Window
     private static DateTime ToLocal(long utcMs) =>
         DateTimeOffset.FromUnixTimeMilliseconds(utcMs).ToLocalTime().DateTime;
 
+    /// <summary>填充日期/时/分/秒下拉：日期仅列出有日志的日子（无数据时退化为
+    /// 首末日期间的自然日）；时分秒默认定位到数据的首末时刻。</summary>
+    private void FillTimeSelectors(IReadOnlyList<DateTime> datesWithLog)
+    {
+        var dates = datesWithLog.Count > 0
+            ? datesWithLog
+            : EnumerateDays(ToLocal(_first).Date, ToLocal(_last).Date).ToList();
+        foreach (var day in dates)
+        {
+            var item = day.ToString("yyyy-MM-dd");
+            _startDate.Items.Add(item);
+            _endDate.Items.Add(item);
+        }
+        for (var h = 0; h < 24; h++) { var item = $"{h:00}时"; _startHour.Items.Add(item); _endHour.Items.Add(item); }
+        for (var m = 0; m < 60; m++) { var item = $"{m:00}分"; _startMinute.Items.Add(item); _endMinute.Items.Add(item); }
+        for (var s = 0; s < 60; s++) { var item = $"{s:00}秒"; _startSecond.Items.Add(item); _endSecond.Items.Add(item); }
+
+        var firstLocal = ToLocal(_first);
+        var lastLocal = ToLocal(_last);
+        SelectNearest(_startDate, firstLocal.Date);
+        SelectTime(_startHour, _startMinute, _startSecond, firstLocal);
+        SelectNearest(_endDate, lastLocal.Date);
+        SelectTime(_endHour, _endMinute, _endSecond, lastLocal);
+    }
+
+    private static IEnumerable<DateTime> EnumerateDays(DateTime start, DateTime end)
+    {
+        for (var day = start; day <= end && day <= start.AddDays(800); day = day.AddDays(1))
+            yield return day;
+    }
+
+    /// <summary>选中与目标日期最近的项（数据只在部分日期存在时自动贴近边界）。</summary>
+    private static void SelectNearest(ComboBox combo, DateTime day)
+    {
+        var best = -1;
+        var bestDelta = long.MaxValue;
+        for (var i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is not string text || !DateTime.TryParseExact(text, "yyyy-MM-dd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)) continue;
+            var delta = Math.Abs(value.Ticks - day.Ticks);
+            if (delta < bestDelta) { bestDelta = delta; best = i; }
+        }
+        if (best >= 0) combo.SelectedIndex = best;
+    }
+
+    private static void SelectTime(ComboBox hour, ComboBox minute, ComboBox second, DateTime time)
+    {
+        hour.SelectedIndex = Math.Clamp(time.Hour, 0, 23);
+        minute.SelectedIndex = Math.Clamp(time.Minute, 0, 59);
+        second.SelectedIndex = Math.Clamp(time.Second, 0, 59);
+    }
+
+    private static bool TryCompose(ComboBox date, ComboBox hour, ComboBox minute, ComboBox second, out DateTime value)
+    {
+        value = default;
+        if (date.SelectedItem is not string day || hour.SelectedItem is not string h ||
+            minute.SelectedItem is not string m || second.SelectedItem is not string s) return false;
+        return DateTime.TryParseExact($"{day} {h}{m}{s}", "yyyy-MM-dd HH时mm分ss秒",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out value);
+    }
+
     private void UpdateCustomEnabled()
     {
         var custom = _scope.SelectedIndex == 1;
-        _start.IsEnabled = custom;
-        _end.IsEnabled = custom;
-        _hint.Text = custom
-            ? $"有效范围 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):yyyy-MM-dd HH:mm:ss}"
-            : "";
+        var vis = custom ? Visibility.Visible : Visibility.Collapsed;
+        _startRow.Visibility = vis;
+        _endRow.Visibility = vis;
+        _hint.Visibility = vis;
+        _hint.Text = custom ? $"有效范围 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):yyyy-MM-dd HH:mm:ss}" : "";
     }
 
     private void OnOk(object sender, RoutedEventArgs e)
@@ -103,10 +176,10 @@ public sealed class ReplayExportDialog : Window
         switch (_scope.SelectedIndex)
         {
             case 1:
-                if (!ParseLocalTime(_start.Text, out var start) ||
-                    !ParseLocalTime(_end.Text, out var end))
+                if (!TryCompose(_startDate, _startHour, _startMinute, _startSecond, out var start) ||
+                    !TryCompose(_endDate, _endHour, _endMinute, _endSecond, out var end))
                 {
-                    _error.Text = "时间格式应为 yyyy-MM-dd HH:mm:ss";
+                    _error.Text = "请选择开始与结束时间";
                     return;
                 }
                 _rangeStart = LocalToUtcMs(start);
@@ -137,10 +210,6 @@ public sealed class ReplayExportDialog : Window
     public bool IncludeStamp { get; private set; }
     public long RangeStart => _rangeStart;
     public long RangeEnd => _rangeEnd;
-
-    private static bool ParseLocalTime(string text, out DateTime value) =>
-        DateTime.TryParseExact(text.Trim(), "yyyy-MM-dd HH:mm:ss",
-            CultureInfo.CurrentCulture, DateTimeStyles.None, out value);
 
     private static long LocalToUtcMs(DateTime local) =>
         new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local)).ToUnixTimeMilliseconds();

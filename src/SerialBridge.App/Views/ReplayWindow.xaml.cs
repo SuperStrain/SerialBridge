@@ -535,7 +535,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private async void OnExportClick(object sender, RoutedEventArgs e)
     {
         if (_first <= 0 || _exporting) return;
-        var dialog = new ReplayExportDialog(_first, _last, _history.Count) { Owner = this };
+        var dialog = new ReplayExportDialog(_first, _last, _history.Count,
+            ReplayQuery.GetDatesWithData(_mapping)) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         var start = dialog.RangeStart;
         var end = dialog.RangeEnd;

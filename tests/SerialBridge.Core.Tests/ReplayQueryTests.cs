@@ -64,6 +64,23 @@ public sealed class ReplayQueryTests : IDisposable
     private ReplaySegmentStore Seed() => new(_seedDir, segmentBytes: 64);
 
     [Fact]
+    public async Task GetDatesWithData_ListsDistinctLocalDays()
+    {
+        var day = 86_400_000L;
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, "day one"u8.ToArray());
+            store.Append(Base + day + 1000, 0, "day two"u8.ToArray());
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var dates = ReplayQuery.GetDatesWithData(runtime);
+        Assert.Equal(2, dates.Count);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(Base).LocalDateTime.Date, dates[0]);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(Base + day).LocalDateTime.Date, dates[1]);
+    }
+
+    [Fact]
     public async Task Read_TextFormat_AssemblesLinesWithFirstByteTime()
     {
         using (var store = Seed())
