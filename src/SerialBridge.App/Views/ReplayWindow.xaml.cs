@@ -17,8 +17,8 @@ namespace SerialBridge.App.Views;
 
 /// <summary>
 /// 日志回溯窗口：只读历史查看，沿用串口终端的深色视觉与 Consolas 字体。
-/// 正文连续分页加载 + 搜索/导出/异常规则高亮；导航只通过手动操作
-/// （快速回溯、精确时间、跳转最早/最新、滚动条翻页）。
+/// 正文连续分页加载 + 悬浮搜索（与串口终端一致）+ 导出/异常规则高亮；
+/// 导航只通过垂直滚动条（边缘自动加载前后内容）与搜索完成。
 /// 打开时定位到最早的有效日志；视图只随手动操作移动，绝不自动滚动。
 /// 日志无时间限制，仅按存储容量淘汰最旧数据（状态栏有淘汰提示）。
 /// 回溯不向设备发送任何数据，也不占用实时串口连接名额。
@@ -39,8 +39,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // 有效历史范围与快速回溯视图（搜索范围“当前视图”用）
     private long _first, _last;
-    private long _viewStart, _viewEnd;
-    private long _anchorTime;                        // 当前正文锚点时间
     private IReadOnlyList<ReplayQuery.Gap> _gaps = [];
     private bool _evicted;                           // 早期日志已按容量淘汰
 
@@ -162,7 +160,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             {
                 if (_lines.Count > 0 || _first > 0)
                 {
-                    _lines = []; _first = _last = 0; _anchorTime = 0;
+                    _lines = []; _first = _last = 0;
                     RenderLog();
                 }
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
@@ -173,12 +171,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (_first == 0 || range.Earliest.Value < _first) _first = range.Earliest.Value;
             _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
-            if (_viewEnd == 0)
+            if (_lines.Count == 0)
             {
+                // 打开时还没有数据，之后数据到达：定位到最早的日志
                 _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
                 _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
-                SetView(_first, _last);
-                await JumpToTimeAsync(_first);   // 打开/首次有数据：定位最早的日志
+                await JumpToTimeAsync(_first);
             }
             else
             {
@@ -201,7 +199,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             var range = await Task.Run(() => ReplayQuery.GetRange(_mapping));
             if (range.Earliest is null || range.Latest is null)
             {
-                _lines = []; _first = _last = 0; _anchorTime = 0;
+                _lines = []; _first = _last = 0;
                 RenderLog();
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
                 StorageText.Text = "";
@@ -214,7 +212,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             _gaps = await Task.Run(() => ReplayQuery.GetGaps(_mapping));
             _nextGapsRefresh = DateTime.UtcNow.AddSeconds(30);
             UpdateCaptureStatus();
-            SetView(_first, _last);
             await JumpToTimeAsync(_first);   // 打开窗口：显示距离当前时间最远的日志
         }
         catch (Exception ex) { StatusText.Text = "加载失败：" + ex.Message; }
@@ -246,7 +243,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async Task JumpToTimeAsync(long time, long? selectTime = null)
     {
-        _anchorTime = Math.Clamp(time, _first, _last);
         _loadCts?.Cancel();
         var cts = new CancellationTokenSource();
         _loadCts = cts;
@@ -586,80 +582,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         // 规则修改后：重建匹配器并重绘正文高亮
         _rulesFingerprint = "";
         RenderLog();
-    }
-
-    // ---------- 手动导航 ----------
-
-    private void SetView(long start, long end)
-    {
-        _viewStart = start;
-        _viewEnd = Math.Max(end, start + 1);
-    }
-
-    private async void OnQuickRangeClick(object sender, RoutedEventArgs e)
-    {
-        if (_last <= 0) return;
-        if (int.TryParse((string)((Button)sender).Tag, out var minutes))
-        {
-            var span = minutes * 60_000L;
-            SetView(Math.Max(_first, _last - span), _last);
-            await JumpToTimeAsync(_last);
-        }
-    }
-
-    private async void OnZoomAllClick(object sender, RoutedEventArgs e)
-    {
-        if (_first <= 0) return;
-        SetView(_first, _last);
-        await JumpToTimeAsync(Math.Clamp(_anchorTime == 0 ? _first : _anchorTime, _first, _last));
-    }
-
-    private async void OnJumpOldestClick(object sender, RoutedEventArgs e)
-    {
-        if (_first <= 0) return;
-        await JumpToTimeAsync(_first);
-    }
-
-    private async void OnJumpLatestClick(object sender, RoutedEventArgs e)
-    {
-        if (_last <= 0) return;
-        await JumpToTimeAsync(_last);
-    }
-
-
-
-    private void OnExactTimeGotFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        if (ExactTimeBox.Text == "yyyy-MM-dd HH:mm:ss")
-        {
-            ExactTimeBox.Text = ToLocal(_last > 0 ? _last : 0).ToString("yyyy-MM-dd HH:mm:ss");
-            ExactTimeBox.Foreground = BrushFromHex("#DCD7CF");
-        }
-    }
-
-    private void OnExactTimeLostFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        if (string.IsNullOrWhiteSpace(ExactTimeBox.Text))
-        {
-            ExactTimeBox.Text = "yyyy-MM-dd HH:mm:ss";
-            ExactTimeBox.Foreground = BrushFromHex("#6C7086");
-        }
-    }
-
-    private async void OnExactJumpClick(object sender, RoutedEventArgs e) => await JumpExactAsync();
-
-    private async Task JumpExactAsync()
-    {
-        if (_first <= 0) return;
-        if (!DateTime.TryParseExact(ExactTimeBox.Text.Trim(), "yyyy-MM-dd HH:mm:ss",
-                CultureInfo.CurrentCulture, DateTimeStyles.None, out var local))
-        {
-            StatusText.Text = "时间格式应为 yyyy-MM-dd HH:mm:ss";
-            return;
-        }
-        var target = new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local))
-            .ToUnixTimeMilliseconds();
-        await JumpToTimeAsync(Math.Clamp(target, _first, _last));
     }
 
     // ---------- 搜索（悬浮查找栏，交互与串口终端一致） ----------

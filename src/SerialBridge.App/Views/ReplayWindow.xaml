@@ -116,7 +116,6 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- 自绘深色标题栏 -->
@@ -198,27 +197,8 @@
             </Grid>
         </Border>
 
-        <!-- 底部导航条（时间轴已移除，仅保留手动导航） -->
-        <Border Grid.Row="3" Background="#181825" Padding="12,8,12,6">
-            <StackPanel Orientation="Horizontal">
-                <TextBlock Style="{StaticResource ToolText}" Text="快速回溯：" Margin="0,0,4,0" />
-                <ui:Button Tag="1" Content="最近 1 分钟" Click="OnQuickRangeClick" />
-                <ui:Button Tag="5" Content="最近 5 分钟" Click="OnQuickRangeClick" />
-                <ui:Button Tag="15" Content="最近 15 分钟" Click="OnQuickRangeClick" />
-                <ui:Button Tag="60" Content="最近 60 分钟" Click="OnQuickRangeClick" />
-                <ui:Button Content="全部" Click="OnZoomAllClick" />
-                <ui:Button Content="跳转最早" Click="OnJumpOldestClick" Margin="6,0,0,0" />
-                <ui:Button Content="跳转最新" Click="OnJumpLatestClick" />
-                <TextBlock Style="{StaticResource ToolText}" Text="精确时间：" Margin="14,0,4,0" />
-                <TextBox x:Name="ExactTimeBox" Style="{StaticResource ToolBox}" Width="150"
-                         Text="yyyy-MM-dd HH:mm:ss" Foreground="#6C7086"
-                         GotKeyboardFocus="OnExactTimeGotFocus" LostKeyboardFocus="OnExactTimeLostFocus" />
-                <ui:Button Content="跳转" Click="OnExactJumpClick" />
-            </StackPanel>
-        </Border>
-
         <!-- 状态栏 -->
-        <Border Grid.Row="4" Background="#181825" Padding="12,4,12,6"
+        <Border Grid.Row="3" Background="#181825" Padding="12,4,12,6"
                 BorderThickness="0,1,0,0" BorderBrush="#313244">
             <Grid>
                 <Grid.ColumnDefinitions>
