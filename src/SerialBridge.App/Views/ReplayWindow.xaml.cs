@@ -59,8 +59,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private bool _exporting;
 
     // 搜索状态
-    private SearchScope _searchScope = SearchScope.AllHistory;
-    private long _searchRangeStart, _searchRangeEnd;
     private Func<string, bool>? _searchPredicate;
     private readonly List<(int Line, int Start, int Length)> _searchMatches = [];
     private int _searchCurrent = -1;
@@ -664,80 +662,83 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         await JumpToTimeAsync(Math.Clamp(target, _first, _last));
     }
 
-    // ---------- 搜索 ----------
+    // ---------- 搜索（悬浮查找栏，交互与串口终端一致） ----------
 
-    private void OnSearchKeyDown(object sender, KeyEventArgs e)
+    private void OnFindOpenClick(object sender, RoutedEventArgs e) => OpenFindBar();
+
+    private void OpenFindBar()
+    {
+        FindBar.Visibility = Visibility.Visible;
+        var selected = LogBox.Selection.Text;
+        if (!string.IsNullOrEmpty(selected) && !selected.Contains('\n') && selected.Length <= 200)
+            FindBox.Text = selected;
+        FindBox.Focus();
+        FindBox.SelectAll();
+        _ = RestartSearchAsync();
+    }
+
+    private void OnFindCloseClick(object sender, RoutedEventArgs e) => CloseFindBar();
+
+    private void CloseFindBar()
+    {
+        FindBar.Visibility = Visibility.Collapsed;
+        ClearSearch();
+        LogBox.Focus();
+    }
+
+    private void OnFindPrevClick(object sender, RoutedEventArgs e) => _ = SearchPrevAsync();
+    private void OnFindNextClick(object sender, RoutedEventArgs e) => _ = SearchNextAsync();
+
+    private void OnFindKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
-            _ = SearchNextAsync();
+            if (e.KeyboardDevice.Modifiers.HasFlag(ModifierKeys.Shift)) _ = SearchPrevAsync();
+            else _ = SearchNextAsync();
             e.Handled = true;
         }
-        else if (e.Key == Key.Escape) { SearchBox.Clear(); ClearSearch(); }
+        else if (e.Key == Key.Escape)
+        {
+            CloseFindBar();
+            e.Handled = true;
+        }
     }
 
-    private async void OnSearchNextClick(object sender, RoutedEventArgs e) => await SearchNextAsync();
-    private async void OnSearchPrevClick(object sender, RoutedEventArgs e) => await SearchPrevAsync();
-
-    private void OnSearchBoxTextChanged(object sender, TextChangedEventArgs e)
+    private void OnFindTextChanged(object sender, TextChangedEventArgs e)
     {
         if (!IsLoaded) return;
-        // 输入防抖：停顿 500ms 后再重置匹配序列并重新统计，避免逐键全量扫描
+        // 输入防抖：停顿 500ms 后重新统计（占位“…”，与终端查找栏一致）
         _searchDebounce.Stop();
         _searchDebounce.Start();
     }
 
-    private async void OnSearchOptionChanged(object sender, RoutedEventArgs e)
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (!IsLoaded) return;
-        await RestartSearchAsync();
-    }
-
-    private async void OnSearchScopeClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new ReplaySearchScopeDialog(_searchScope, _searchRangeStart, _searchRangeEnd) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-        _searchScope = dialog.Scope;
-        _searchRangeStart = dialog.RangeStart;
-        _searchRangeEnd = dialog.RangeEnd;
-        SearchScopeText.Text = _searchScope switch
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            SearchScope.ViewRange => "搜索范围：当前时间轴视图",
-            SearchScope.Custom => $"搜索范围：{ToLocal(_searchRangeStart):MM-dd HH:mm:ss} ~ {ToLocal(_searchRangeEnd):MM-dd HH:mm:ss}",
-            _ => "搜索范围：全部有效历史",
-        };
-        await RestartSearchAsync();
-    }
-
-    private (long Start, long End) SearchBounds()
-    {
-        if (_searchScope == SearchScope.ViewRange && _viewEnd > _viewStart) return (_viewStart, _viewEnd);
-        if (_searchScope == SearchScope.Custom && _searchRangeEnd > _searchRangeStart)
-            return (_searchRangeStart, _searchRangeEnd);
-        return (_first, _last);
+            OpenFindBar();
+            e.Handled = true;
+        }
+        else if (key == Key.F3)
+        {
+            if (FindBar.Visibility != Visibility.Visible) OpenFindBar();
+            else if (e.KeyboardDevice.Modifiers.HasFlag(ModifierKeys.Shift)) _ = SearchPrevAsync();
+            else _ = SearchNextAsync();
+            e.Handled = true;
+        }
+        else if (key == Key.Escape && FindBar.Visibility == Visibility.Visible)
+        {
+            CloseFindBar();
+            e.Handled = true;
+        }
     }
 
     private Func<string, bool>? BuildSearchPredicate()
     {
-        var keyword = SearchBox.Text;
+        var keyword = FindBox.Text;
         if (string.IsNullOrWhiteSpace(keyword)) return null;
-        var caseSensitive = SearchCaseCheck.IsChecked == true;
-        if (SearchRegexCheck.IsChecked == true)
-        {
-            try
-            {
-                var regex = new Regex(keyword,
-                    caseSensitive ? RegexOptions.CultureInvariant : RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-                    ReplayRuleMatcher.RegexTimeout);
-                return text => { try { return regex.IsMatch(text); } catch (RegexMatchTimeoutException) { return false; } };
-            }
-            catch (Exception ex) when (ex is ArgumentException or RegexParseException)
-            {
-                StatusText.Text = "正则表达式无效：" + ex.Message;
-                return null;
-            }
-        }
-        return text => text.Contains(keyword, caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+        return text => text.Contains(keyword, StringComparison.OrdinalIgnoreCase);
     }
 
     private void ClearSearch()
@@ -746,12 +747,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _searchCurrent = -1;
         _searchTotal = -1;
         _searchPosTime = long.MinValue;
+        _searchPosStart = 0;
         _searchWrapped = false;
-        SearchCountText.Text = "";
+        FindCount.Text = "0/0";
         RenderLog();
     }
 
-    /// <summary>关键词或范围变化：重置匹配序列并后台统计范围内命中行数。</summary>
+    /// <summary>关键词变化：重置匹配序列并后台统计全部有效历史的命中次数
+    /// （统计期间计数显示“…”；行为与串口终端查找栏一致：忽略大小写的子串匹配）。</summary>
     private async Task RestartSearchAsync()
     {
         _searchCountCts?.Cancel();
@@ -759,23 +762,34 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _searchCurrent = -1;
         _searchTotal = -1;
         _searchPosTime = long.MinValue;
+        _searchPosStart = 0;
         _searchWrapped = false;
         _searchPredicate = BuildSearchPredicate();
-        if (_searchPredicate is null) { SearchCountText.Text = ""; RenderLog(); return; }
+        if (_searchPredicate is null) { FindCount.Text = "0/0"; RenderLog(); return; }
         RenderLog();
         var cts = new CancellationTokenSource();
         _searchCountCts = cts;
-        SearchCountText.Text = "统计中…";
+        FindCount.Text = "…";
         try
         {
-            var (start, end) = SearchBounds();
+            var (start, end) = (_first, _last);
+            var keyword = FindBox.Text;
             var predicate = _searchPredicate;
             var isHex = _mapping.Config.DataLog.Format == DataLogFormat.Hex;
             var total = await Task.Run(() =>
             {
                 int count = 0;
                 foreach (var line in ReplayQuery.Read(_mapping, start, end, cts.Token))
-                    if (predicate(isHex ? line.Text : AnsiTextRenderer.Strip(line.Text))) count++;
+                {
+                    var text = isHex ? line.Text : AnsiTextRenderer.Strip(line.Text);
+                    if (!predicate(text)) continue;
+                    var at = 0;
+                    while ((at = text.IndexOf(keyword, at, StringComparison.OrdinalIgnoreCase)) >= 0)
+                    {
+                        count++;
+                        at += Math.Max(1, keyword.Length);
+                    }
+                }
                 return count;
             }, cts.Token);
             if (cts.IsCancellationRequested) return;
@@ -789,17 +803,15 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private void UpdateSearchCountText()
     {
-        if (_searchTotal < 0) { SearchCountText.Text = "统计中…"; return; }
+        if (_searchTotal < 0) { FindCount.Text = "…"; return; }
+        if (_searchTotal == 0) { FindCount.Text = "0/0"; return; }
         if (_searchCurrent >= 0 && _searchCurrent < _searchMatches.Count)
-        {
-            var line = _searchMatches[_searchCurrent].Line;
-            var time = line < _lines.Count ? ToLocal(_lines[line].UtcMs).ToString("HH:mm:ss") : "";
-            SearchCountText.Text = $"共 {_searchTotal} 行命中 · 当前 {time}";
-        }
-        else SearchCountText.Text = $"共 {_searchTotal} 行命中";
+            FindCount.Text = $"{_searchCurrent + 1}/{_searchTotal}";
+        else
+            FindCount.Text = $"0/{_searchTotal}";
     }
 
-    /// <summary>下一处：先在缓冲内找；耗尽则按页向下加载直到命中或到达范围末尾；
+    /// <summary>下一处：先在缓冲内找；耗尽则按页向下加载直到命中或到达末尾；
     /// 到末尾仍未命中则跳回历史起点环绕一次。</summary>
     private async Task SearchNextAsync()
     {
@@ -933,33 +945,16 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private IEnumerable<(int Start, int Length)> MatchSpans(string text)
     {
-        var keyword = SearchBox.Text;
-        if (SearchRegexCheck.IsChecked == true)
+        var keyword = FindBox.Text;
+        if (keyword.Length == 0) yield break;
+        var start = 0;
+        while ((start = text.IndexOf(keyword, start, StringComparison.OrdinalIgnoreCase)) >= 0)
         {
-            Regex? regex = null;
-            try
-            {
-                regex = new Regex(keyword, SearchCaseCheck.IsChecked == true
-                    ? RegexOptions.CultureInvariant
-                    : RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
-                    ReplayRuleMatcher.RegexTimeout);
-            }
-            catch (Exception) { yield break; }
-            foreach (Match m in regex.Matches(text))
-                if (m.Length > 0) yield return (m.Index, m.Length);
-        }
-        else
-        {
-            var comparison = SearchCaseCheck.IsChecked == true
-                ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-            var start = 0;
-            while ((start = text.IndexOf(keyword, start, comparison)) >= 0)
-            {
-                yield return (start, keyword.Length);
-                start += keyword.Length;
-            }
+            yield return (start, keyword.Length);
+            start += keyword.Length;
         }
     }
+
 
     private void OnStampChanged(object sender, RoutedEventArgs e) => RenderLog();
 
@@ -1042,10 +1037,3 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     }
 }
 
-/// <summary>搜索范围选项。</summary>
-public enum SearchScope
-{
-    AllHistory,
-    ViewRange,
-    Custom,
-}
