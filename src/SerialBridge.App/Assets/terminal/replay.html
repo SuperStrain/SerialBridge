@@ -292,12 +292,46 @@
     return new TextDecoder().decode(bytes);
   }
 
-  // 整体重设：scrollTop = 'top' | 'bottom' | 行号（前插后恢复视口用）
+  // 去掉行首时间戳前缀（新旧两种格式），得到纯内容用于跨状态锚定
+  function stripStampPrefix(t) {
+    return t
+      .replace(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\]\s/, '')
+      .replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s/, '');
+  }
+
+  // 整体重设：scrollTop = 'keep'（按内容锚定保持视口）| 'top' | 'bottom' | 行号
   window.setHistoryB64 = function (b64, scrollTop) {
+    const buffer = term.buffer.active;
+    let anchorRow = -1, anchorText = '';
+    if (scrollTop === 'keep') {
+      anchorRow = buffer.viewportY;
+      const line = buffer.getLine(anchorRow);
+      if (line) anchorText = stripStampPrefix(line.translateToString(true));
+    }
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
     term.reset();
     term.write(text, () => {
-      if (scrollTop === 'top') term.scrollToLine(0);
+      if (scrollTop === 'keep') {
+        // 时间戳开关会改变长行换行数，行号随之漂移；
+        // 以“视口首行内容”为锚，在新缓冲中就近搜索同一内容行
+        const nb = term.buffer.active;
+        let restoreRow = anchorRow >= 0 ? Math.min(anchorRow, nb.length - 1) : 0;
+        if (anchorText) {
+          let found = -1;
+          for (let radius = 0; radius <= 500 && found < 0; radius += 50) {
+            const from = Math.max(0, anchorRow - radius);
+            const to = Math.min(nb.length - 1, anchorRow + radius);
+            for (let r = from; r <= to; r++) {
+              if (stripStampPrefix(nb.getLine(r).translateToString(true)) === anchorText) {
+                found = r;
+                break;
+              }
+            }
+          }
+          if (found >= 0) restoreRow = found;
+        }
+        term.scrollToLine(restoreRow);
+      } else if (scrollTop === 'top') term.scrollToLine(0);
       else if (typeof scrollTop === 'number') term.scrollToLine(scrollTop);
       else term.scrollToBottom();
       refreshFind(false);
