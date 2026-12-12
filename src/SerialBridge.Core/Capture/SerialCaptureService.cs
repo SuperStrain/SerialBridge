@@ -24,7 +24,7 @@ public sealed class SerialCaptureOptions
     public DataLogTextEncoding TextEncoding { get; init; } = DataLogTextEncoding.Utf8;
     public int RetentionDays { get; init; } = 30;
     public bool Replay { get; init; }
-    public long MaxStorageBytes { get; init; } = 8L * 1024 * 1024 * 1024;
+    public long MaxStorageBytes { get; init; } = 512L * 1024 * 1024;
     public long MaxFileBytes { get; init; } = 50L * 1024 * 1024;
     public long MinFreeDiskBytes { get; init; } = 500L * 1024 * 1024;
     public int QueueCapacity { get; init; } = 2048;

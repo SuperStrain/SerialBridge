@@ -46,7 +46,7 @@ public partial class MappingEditViewModel : ObservableObject
     [ObservableProperty] private string _dataLogDirectory = "";
     [ObservableProperty] private int _dataLogFormatIndex;       // 0=文本 1=HEX
     [ObservableProperty] private int _dataLogEncodingIndex;     // 0=UTF-8 1=GBK（仅文本模式）
-    [ObservableProperty] private string _dataLogMaxFileMBText = "8192";
+    [ObservableProperty] private string _dataLogMaxFileMBText = "512";
     [ObservableProperty] private bool _autoReconnect = true;
     [ObservableProperty] private string _reconnectSecondsText = "3";
     [ObservableProperty] private bool _autoStart;
