@@ -123,13 +123,16 @@ def main():
             offset = page.get("next_offset")
             if offset is None:
                 if page.get("truncated"):
-                    print("Result truncated server-side; use --capture for complete results.", file=sys.stderr)
+                    # 服务端查询超时且没有可续读的位置（truncated 与 next_offset 为空同时出现）
+                    raise RuntimeError("server-side query timed out before returning any records for this page; "
+                                       "narrow the time range or simplify the keyword")
                 break
             if not output and remaining == 0:
                 truncated = True
                 break
             if offset <= params["offset"]:
-                raise RuntimeError("invalid pagination")
+                raise RuntimeError("server-side query made no progress (timed out); "
+                                   "narrow the time range or simplify the keyword")
             params["offset"] = offset
     finally:
         if output:

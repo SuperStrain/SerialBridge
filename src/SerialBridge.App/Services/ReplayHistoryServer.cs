@@ -17,10 +17,13 @@ namespace SerialBridge.App.Services;
 /// 也不接受任何设备控制语义（GET only、无路径参数）。
 /// 基于 TcpListener 自实现极简 HTTP：HttpListener 的非回环前缀需要 netsh URL ACL
 /// 授权，TcpListener 则无需管理员即可默认提供局域网访问。
+/// 并发查询槽在读完请求头并通过鉴权之后才占用：未认证、畸形、空闲的连接都不占槽，
+/// 槽满时请求已读完，429 不会因带着未读数据关闭（触发 RST）而丢失。
 /// </summary>
 public sealed class ReplayHistoryServer : IAsyncDisposable
 {
     private const int MaxConcurrentRequests = 2;
+    private const int MaxConnections = 64;               // 同时保持的连接数上限（含未认证与空闲连接）
     private const int MaxResponseBytes = 512 * 1024;
     private const int MaxKeywordBytes = 256;
     private const int MaxHeaderBytes = 16 * 1024;
@@ -30,6 +33,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     private Task? _worker;
     private readonly byte[] _token;
     private readonly SemaphoreSlim _slots = new(MaxConcurrentRequests, MaxConcurrentRequests);
+    private int _connections;
     private readonly bool _remote;
     private readonly int _port;
 
@@ -59,18 +63,26 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             TcpClient client;
             try { client = await listener.AcceptTcpClientAsync(_stop.Token); }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException) { break; }
-            if (!_slots.Wait(0))
+            if (Interlocked.Increment(ref _connections) > MaxConnections)
             {
-                await SendAsync(client, 429, "{\"error\":\"too_many_requests\"}");
-                client.Close();
+                Interlocked.Decrement(ref _connections);
+                client.Close();   // 只为限制资源占用，超出的连接不回应
                 continue;
             }
-            _ = Task.Run(async () =>
-            {
-                try { await HandleClientAsync(client); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { LogX.Warn("历史日志请求失败：" + ex.Message); }
-                finally { try { client.Close(); } catch { } _slots.Release(); }
-            });
+            _ = Task.Run(() => ServeAsync(client));
+        }
+    }
+
+    // 并发查询槽在读完请求头并通过鉴权后才占用（见 HandleClientAsync），这里只限制
+    // 同时保持的连接数，避免大量空闲连接无界占用内存。
+    private async Task ServeAsync(TcpClient client)
+    {
+        try { await HandleClientAsync(client); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { LogX.Warn("历史日志请求失败：" + ex.Message); }
+        finally
+        {
+            try { client.Close(); } catch { }
+            Interlocked.Decrement(ref _connections);
         }
     }
 
@@ -113,28 +125,42 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
 
         var request = new HttpRequestData(path, query, auth, method);
-        await HandleAsync(request, async (value, status) =>
+
+        // 鉴权与只读检查在占用并发槽之前完成：未认证、畸形、空闲的连接都不占槽；
+        // 并发槽满时请求头已读完，连接上没有未读数据，429 不会在关闭时丢失。
+        if (!Authorized(request.AuthHeader)) { await SendAsync(client, 401, "{\"error\":\"unauthorized\"}"); return; }
+        if (request.Method != "GET") { await SendAsync(client, 405, "{\"error\":\"read_only\"}"); return; }
+        if (!_slots.Wait(0)) { await SendThenCloseAsync(client, 429, "{\"error\":\"too_many_requests\"}"); return; }
+        try
         {
-            var body = JsonSerializer.SerializeToUtf8Bytes(value);
-            await SendAsync(client, status, Encoding.UTF8.GetString(body));
-        });
+            await HandleAsync(request, async (value, status) =>
+            {
+                var body = JsonSerializer.SerializeToUtf8Bytes(value);
+                await SendAsync(client, status, Encoding.UTF8.GetString(body));
+            });
+        }
+        finally { _slots.Release(); }
     }
+
+    private bool Authorized(string auth) =>
+        auth.StartsWith("Bearer ", StringComparison.Ordinal) &&
+        CryptographicOperations.FixedTimeEquals(_token, Encoding.UTF8.GetBytes(auth[7..]));
 
     private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json)
     {
-        var auth = c.AuthHeader;
-        if (!auth.StartsWith("Bearer ", StringComparison.Ordinal) ||
-            !CryptographicOperations.FixedTimeEquals(_token, Encoding.UTF8.GetBytes(auth[7..])))
-        { await json(new { error = "unauthorized" }, 401); return; }
-        if (c.Method != "GET") { await json(new { error = "read_only" }, 405); return; }
+        // 鉴权与只读检查已在占用并发槽之前完成（HandleClientAsync）
         var path = c.Path;
-        var mappings = AppServices.Manager.Mappings;
         if (path == "/api/v1/history/mappings")
         {
-            await json(mappings.Select(m => new { mapping_id = m.Config.Id, name = m.Config.Name, tcp_port = m.Config.ListenPort }), 200);
+            await json(AppServices.Manager.Mappings.Select(m => new
+                { mapping_id = m.Config.Id, name = m.Config.Name, tcp_port = m.Config.ListenPort }), 200);
             return;
         }
+        // 先判断路由再解析映射：未知路径不应报成 mapping_not_found
+        if (path is not ("/api/v1/history/range" or "/api/v1/history/read" or "/api/v1/history/search"))
+        { await json(new { error = "not_found" }, 404); return; }
         var q = c.Query;
+        var mappings = AppServices.Manager.Mappings;
         var mapping = Guid.TryParse(q["mapping_id"], out var id)
             ? mappings.FirstOrDefault(m => m.Config.Id == id)
             : int.TryParse(q["mapping_port"], out var port)
@@ -163,8 +189,6 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }, 200);
             return;
         }
-        if (path is not ("/api/v1/history/read" or "/api/v1/history/search"))
-        { await json(new { error = "not_found" }, 404); return; }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
             start < -62135596800000L || end > 253402300799999L)
         { await json(new { error = "invalid_range" }, 400); return; }
@@ -189,10 +213,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         long bytes = 0;
         int matched = 0;
         bool more = false;
+        bool timedOut = false;
         try
         {
             foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token))
             {
+                // 正则逐行执行（每行最长 200 ms），取消只在记录之间被观察到；逐行检查让
+                // 30 秒上限对响应时间同样有效（Skill 脚本等待响应的上限是 35 秒）。
+                if (request.IsCancellationRequested) throw new OperationCanceledException(request.Token);
                 bool hit = path.EndsWith("/search") ? match!(line.Text) : true;   // /read 不过滤
                 if (!hit) continue;
                 if (matched++ < skip) continue;
@@ -211,13 +239,20 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             // 30 秒查询超时：返回已收集的部分结果并标注截断
             more = true;
+            timedOut = true;
         }
+        // 超时且一无所获时没有可续读的位置：返回与请求相同的 offset 只会让客户端原地重试
+        bool canContinue = more && !(timedOut && lines.Count == 0);
+        string note = !more ? ""
+            : !timedOut ? "结果被截断（达到分页/输出上限），可用 offset 续读"
+            : canContinue ? "查询超时，返回的是部分结果，可用 offset 续读；仍然超时请缩小时间范围"
+            : "查询超时且没有找到记录，无法续读；请缩小时间范围或简化关键词";
         await json(new
         {
             records = lines,
-            next_offset = more ? (long?)skip + lines.Count : null,
+            next_offset = canContinue ? (long?)skip + lines.Count : null,
             truncated = more,
-            truncated_note = more ? "结果被截断（达到分页/输出上限或查询超时），可用 offset 续读" : "",
+            truncated_note = note,
             effective_start = start,
             end,
         }, 200);
@@ -297,6 +332,25 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         await stream.WriteAsync(head, CancellationToken.None);
         await stream.WriteAsync(body, CancellationToken.None);
         await stream.FlushAsync(CancellationToken.None);
+    }
+
+    /// <summary>写出响应后等对端关闭再释放连接。带着未读数据直接 Close 时 TCP 栈会发送
+    /// RST 并丢弃尚未发出的响应，客户端只能看到连接被重置。</summary>
+    internal static async Task SendThenCloseAsync(TcpClient client, int status, string json)
+    {
+        // Shutdown 之后 TcpClient 不再视为已连接，GetStream 会抛 InvalidOperationException；
+        // 先取好流，之后一直用同一个实例。
+        var stream = client.GetStream();
+        await SendAsync(client, status, json);
+        try
+        {
+            client.Client.Shutdown(SocketShutdown.Send);
+            using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var buffer = new byte[4096];
+            while (await stream.ReadAsync(buffer, drain.Token) > 0) { }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
+        { /* 对端已断开或等待超时：响应已写出，直接关闭 */ }
     }
 
     public async ValueTask DisposeAsync()

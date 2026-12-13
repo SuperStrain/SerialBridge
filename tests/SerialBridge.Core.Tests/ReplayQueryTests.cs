@@ -101,6 +101,21 @@ public sealed class ReplayQueryTests : IDisposable
     }
 
     [Fact]
+    public async Task Read_StripsTrailingCarriageReturns_KeepsInnerOnes()
+    {
+        // 串口控制台常把已有的 CRLF 再翻译成 CR CR LF。行文本约定：不含行结束符
+        // （行尾的 CR 全部去除，导出文件在编辑器里才不会多出空行），行内的 CR（进度覆写等）保留。
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, "a\r\nb\r\r\nc\rd\re\nf"u8.ToArray());
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var lines = ReplayQuery.Read(runtime, 0, long.MaxValue).Select(l => l.Text).ToList();
+        Assert.Equal(["a", "b", "c\rd\re", "f"], lines);
+    }
+
+    [Fact]
     public async Task Read_GbkDecoding_TranscodesDeviceBytes()
     {
         using (var store = Seed())
