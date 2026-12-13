@@ -108,6 +108,35 @@ public sealed class ReplayHistoryServerTests
             Encoding.ASCII.GetString(response.ToArray()));
     }
 
+    [Fact]
+    public async Task UpdateToken_TakesEffectImmediately_OldTokenStopsWorking()
+    {
+        // 设置页“重新生成”令牌后，运行中的服务必须立即换用新令牌：旧令牌随即失效，
+        // 新令牌马上可用，不需要重启应用。用未知路径区分：令牌有效时 404，无效时 401。
+        var port = FreePort();
+        await using var server = new ReplayHistoryServer(port, Token, remoteAccess: false);
+        server.Start();
+
+        server.UpdateToken("rotated-token");
+
+        Assert.StartsWith("HTTP/1.1 401 Unauthorized", await SendAsync(port, Get("/api/v1/history/unknown")));
+        Assert.StartsWith("HTTP/1.1 404 Not Found",
+            await SendAsync(port, Get("/api/v1/history/unknown").Replace(Token, "rotated-token")));
+    }
+
+    [Fact]
+    public async Task UpdateToken_RejectsBlankToken()
+    {
+        // 空白令牌会让所有请求都通过不了鉴权，等于把服务关掉；拒绝更换，保留原令牌。
+        var port = FreePort();
+        await using var server = new ReplayHistoryServer(port, Token, remoteAccess: false);
+        server.Start();
+
+        Assert.Throws<ArgumentException>(() => server.UpdateToken(" "));
+
+        Assert.StartsWith("HTTP/1.1 404 Not Found", await SendAsync(port, Get("/api/v1/history/unknown")));
+    }
+
     private static int FreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

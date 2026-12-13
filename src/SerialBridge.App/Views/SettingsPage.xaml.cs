@@ -222,6 +222,7 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     {
         _general.ReplayApiToken = Convert.ToHexString(
             System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        AppServices.UpdateReplayApiToken(_general.ReplayApiToken);   // 运行中的服务立即换用新令牌
         _synchronizingReplayApi = true;
         try { OnPropertyChanged(nameof(ReplayApiToken)); }
         finally { _synchronizingReplayApi = false; }

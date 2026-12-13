@@ -86,6 +86,10 @@ public static class AppServices
         LogX.Info($"全局服务初始化完成（主题：{Settings.General.Theme}）");
     }
 
+    /// <summary>更换历史日志服务的访问令牌：设置页“重新生成”后立即生效，旧令牌随即失效，
+    /// 不需要重启应用。服务没有启动成功时没有可更换的对象。</summary>
+    public static void UpdateReplayApiToken(string token) => _historyServer?.UpdateToken(token);
+
     /// <summary>
     /// 启动时恢复所有已保存的映射；其中勾选了“自动运行”且允许恢复的映射自动启动。
     /// </summary>

@@ -31,7 +31,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     private TcpListener? _listener;
     private readonly CancellationTokenSource _stop = new();
     private Task? _worker;
-    private readonly byte[] _token;
+    private byte[] _token;                              // 运行中可更换（UpdateToken），读写都经 Volatile
     private readonly SemaphoreSlim _slots = new(MaxConcurrentRequests, MaxConcurrentRequests);
     private int _connections;
     private readonly bool _remote;
@@ -44,6 +44,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         _token = Encoding.UTF8.GetBytes(token);
         _remote = remoteAccess;
         _port = port;
+    }
+
+    /// <summary>更换访问令牌，立即生效：之后到达的请求只接受新令牌（设置页“重新生成”）。</summary>
+    public void UpdateToken(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            throw new ArgumentException("Invalid history service configuration");
+        Volatile.Write(ref _token, Encoding.UTF8.GetBytes(token));
     }
 
     public void Start()
@@ -144,7 +152,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
     private bool Authorized(string auth) =>
         auth.StartsWith("Bearer ", StringComparison.Ordinal) &&
-        CryptographicOperations.FixedTimeEquals(_token, Encoding.UTF8.GetBytes(auth[7..]));
+            CryptographicOperations.FixedTimeEquals(Volatile.Read(ref _token), Encoding.UTF8.GetBytes(auth[7..]));
 
     private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json)
     {
