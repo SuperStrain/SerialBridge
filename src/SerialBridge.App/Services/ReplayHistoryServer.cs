@@ -350,7 +350,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (mapping is null) { await json(new { error = "mapping_not_found" }, 404); return; }
         if (path == "/api/v1/history/range")
         {
-            var r = ReplayQuery.GetRange(mapping);
+            var r = ReplayQuery.GetRange(mapping, readOnly: true);
             var gaps = ReplayQuery.GetGaps(mapping, capturedRange: r);
             await json(new
             {
@@ -380,7 +380,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }, 200);
             return;
         }
-        var available = ReplayQuery.GetRange(mapping);
+        var available = ReplayQuery.GetRange(mapping, readOnly: true);
         if (q["cursor"] is null && q["last"] is { } relative)
         {
             if (relative.Length < 2 || !long.TryParse(relative[..^1], out var duration) ||
@@ -749,7 +749,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         // Check destructive changes again after reading, including a clear or
         // eviction that happened within the current segment.
         ReplayQuery.Range current;
-        try { current = ReplayQuery.GetRange(mapping); }
+        try { current = ReplayQuery.GetRange(mapping, readOnly: true); }
         catch
         {
             cursor.Dispose();
