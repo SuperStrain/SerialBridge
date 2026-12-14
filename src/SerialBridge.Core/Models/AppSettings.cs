@@ -26,13 +26,13 @@ public sealed class GeneralSettings
     /// <summary>Explicit opt-in for LAN discovery responses; defaults to false.</summary>
     public bool AllowLanDiscovery { get; set; }
     public int ReplayApiPort { get; set; } = 8765;
-    public string ReplayApiToken { get; set; } = "";
+    public string ReplayApiToken { get; set; } = DefaultReplayApiToken;
 
-    /// <summary>旧版公开令牌，仅用于识别并迁移不安全的配置。</summary>
+    /// <summary>历史日志 API 的默认访问令牌；可在设置中重新生成。</summary>
     public const string DefaultReplayApiToken = "sb-history-token";
 
-    /// <summary>局域网访问须主动开启；默认仅监听本机回环。</summary>
-    public bool ReplayApiRemote { get; set; }
+    /// <summary>默认允许局域网访问；关闭后仅监听本机回环。</summary>
+    public bool ReplayApiRemote { get; set; } = true;
 
 }
 
