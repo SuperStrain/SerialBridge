@@ -81,7 +81,7 @@ https://github.com/user-attachments/assets/e6fa1c20-761f-4ae9-a3da-4ff2781e7a71
 SerialBridge 同样支持普通 TCP 客户端和人工调试工具；**它提供的是透明串口通道，而不是内置 AI 模型或无需授权的自动控制系统**。
 
 <div align="center">
-  <img src="docs/assets/serialbridge-agent-workflow-zh.svg" alt="AI Agent 通过局域网 TCP 访问 SerialBridge，再经串口双向连接嵌入式开发板" width="100%" />
+  <img src="docs/assets/serialbridge-agent-workflow-zh.svg" alt="AI Agent 通过独立的实时 TCP 和只读历史 HTTP 通道访问 SerialBridge，串口数据异步持久化" width="100%" />
 </div>
 
 > **透明透传**：SerialBridge 转发原始字节，不将 TCP 流量包装成 Telnet 或其他控制协议。实际串口参数由 Windows 端映射配置决定。
@@ -182,7 +182,9 @@ flowchart LR
         UI["串口映射 / 远程连接 / 设置"]
         TERM["统一串口终端<br/>WebView2 + xterm.js"]
         MACRO["快捷命令 / 宏"]
-        MON["本机映射监控 / 日志"]
+        MON["本机映射监控"]
+        REPLAY["ReplayWindow<br/>日志回溯窗口"]
+        HTTP["ReplayHistoryServer<br/>只读 HTTP · 默认 8765"]
     end
     subgraph CORE["SerialBridge.Core · .NET 8"]
         subgraph HOST["本机串口服务端"]
@@ -198,7 +200,12 @@ flowchart LR
             RESP["LanDiscoveryResponder"]
         end
         SESSION["ITerminalSession<br/>本机 / 远程终端抽象"]
-        STORE["ConfigStore · Capture · Logging"]
+        STORE["ConfigStore · Logging"]
+        subgraph HISTORY["持久化日志回溯"]
+            CAP["SerialCaptureService"] --> SEG["ReplaySegmentStore"]
+            SEG --> IDX["ReplaySegmentIndex<br/>SQLite"]
+            QUERY["ReplayQuery"] --> SEG
+        end
     end
     UI --> MM
     UI --> RM
@@ -207,10 +214,14 @@ flowchart LR
     TERM <--> SESSION
     MACRO --> SESSION
     MON -.-> MR
+    MR --> CAP
+    REPLAY --> QUERY
+    HTTP --> QUERY
     SESSION <--> MR
     SESSION <--> RS
     SP <--> DEVICE["本机 COM / 开发板"]
-    TS <--> CLIENT["局域网 TCP 客户端 / AI Agent"]
+    TS <-->|实时 TCP| CLIENT["TCP 客户端 / AI Agent<br/>serial_session.py"]
+    HTTP <-->|HTTP GET · Bearer| AGENT["AI Agent<br/>serial_history.py"]
     RS <--> SERVER["远端原始 TCP 串口服务"]
     SCAN -. "UDP 39001 查询" .-> RESP
     RESP -. "需显式开启发现" .-> SCAN
@@ -220,14 +231,17 @@ flowchart LR
     classDef app fill:#e8f0ff,stroke:#477dd6,color:#123d81
     classDef core fill:#eff6ff,stroke:#6c97c9,color:#15375d
     classDef edge fill:#e7f7ee,stroke:#3a9e72,color:#185c3e
-    class UI,TERM,MACRO,MON app
+    class UI,TERM,MACRO,MON,REPLAY,HTTP app
     class MM,MR,SP,TS,RM,RS,SCAN,RESP,SESSION,STORE core
-    class DEVICE,CLIENT,SERVER edge
+    class DEVICE,CLIENT,SERVER,AGENT edge
+    classDef history fill:#e5f5ed,stroke:#56a487,color:#175d45
+    class CAP,SEG,IDX,QUERY history
 ```
 
 - **语言与框架：** C#、.NET 8、WPF、WPF-UI、CommunityToolkit.Mvvm
 - **双角色：** 同一个 SerialBridge 既可提供本机 COM→TCP 服务，也可主动连接其他原始 TCP 串口服务；内置终端通过 `ITerminalSession` 抽象支持本机和远程会话。
 - **可选发现：** `LanDiscoveryScanner` 与 `LanDiscoveryResponder` 通过 UDP 39001 交换可用映射元数据，只有手动允许发现的服务端才响应；串口数据始终通过原始 TCP 传输。
+- **日志回溯：** `SerialCaptureService` 异步采集，`ReplaySegmentStore` 与 SQLite 索引持久化；`ReplayQuery` 为本地回溯窗口与只读 HTTP API 提供查询能力。
 - **串口与网络：** `System.IO.Ports`、`TcpListener` / Socket、`System.Threading.Channels`
 - **终端：** WebView2 + xterm.js
 - **测试与发布：** xUnit、模拟串口、GitHub Actions、Inno Setup
