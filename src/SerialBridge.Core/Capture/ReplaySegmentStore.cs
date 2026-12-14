@@ -28,6 +28,7 @@ public sealed class ReplaySegmentStore : IDisposable
         _index = new ReplaySegmentIndex(directory);
         _segmentBytes = segmentBytes;
         if (recover) Recover();
+        HasEvicted = _index.HasEvicted;
     }
 
     private string FilePath(Guid id, string extension) =>
@@ -43,7 +44,11 @@ public sealed class ReplaySegmentStore : IDisposable
         foreach (var segment in _index.Find(long.MinValue, long.MaxValue))
         {
             seen.Add(segment.Id);
-            if (!File.Exists(FilePath(segment.Id, ".seg"))) _index.Remove(segment.Id);
+            if (!File.Exists(FilePath(segment.Id, ".seg")))
+            {
+                _index.MarkMissing();
+                _index.Remove(segment.Id);
+            }
         }
         foreach (var path in Directory.EnumerateFiles(_directory))
         {
@@ -62,7 +67,11 @@ public sealed class ReplaySegmentStore : IDisposable
                     last = Math.Max(last, record.UtcMs);
                     valid = stream.Position;
                 }
-                if (stream.Length != valid) stream.SetLength(valid);
+                if (stream.Length != valid)
+                {
+                    _index.MarkMissing();
+                    stream.SetLength(valid);
+                }
             }
             if (valid == 0)
             {
@@ -267,7 +276,7 @@ public sealed class ReplaySegmentStore : IDisposable
                 if (total <= maxBytes) break;
                 try { File.Delete(FilePath(segment.Id, ".seg")); }
                 catch (IOException) { continue; }   // 外部占用：保留，下轮再试
-                _index.Remove(segment.Id);
+                _index.Remove(segment.Id, evicted: true);
                 total -= segment.SizeBytes;
                 HasEvicted = true;
             }
@@ -276,6 +285,8 @@ public sealed class ReplaySegmentStore : IDisposable
 
     /// <summary>是否发生过容量淘汰（供状态栏/API 提示最早的日志已被移除）。</summary>
     public bool HasEvicted { get; private set; }
+
+    public bool HasMissingData => _index.HasMissingData;
 
     /// <summary>清理不属于任何现存映射的孤儿回溯目录（旧版本删除映射时
     /// 不清理所留）。仅删除目录名为 32 位十六进制映射 ID 且不在 liveIds
