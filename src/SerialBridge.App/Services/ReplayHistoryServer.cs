@@ -91,6 +91,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
     }
 
+    private void DiscardCursor(string key)
+    {
+        lock (_cursorGate)
+        {
+            if (_cursors.Remove(key, out var cursor)) cursor.Dispose();
+        }
+    }
+
     private HistoryCursor? TakeCursor(string key)
     {
         lock (_cursorGate)
@@ -223,7 +231,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 disconnected.Token.ThrowIfCancellationRequested();
                 var body = JsonSerializer.SerializeToUtf8Bytes(value);
                 if (body.Length > MaxResponseBytes)
+                {
+                    // A cursor page must not be published when the response is rejected.
+                    using var parsed = JsonDocument.Parse(body);
+                    if (parsed.RootElement.ValueKind == JsonValueKind.Object &&
+                        parsed.RootElement.TryGetProperty("next_cursor", out var continuation) &&
+                        continuation.ValueKind == JsonValueKind.String && continuation.GetString() is string key)
+                        DiscardCursor(key);
                     await SendAsync(client, 413, "{\"error\":\"response_too_large\"}");
+                }
                 else
                     await SendAsync(client, status, Encoding.UTF8.GetString(body));
             }, disconnected.Token, authToken);
@@ -762,22 +778,31 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         var snapshot = cursor.Available;
         bool loss = snapshot.HasMissingData || (snapshot.Evicted &&
             (snapshot.Earliest is null || cursor.Start < snapshot.Earliest.Value));
-        await json(new
+        try
         {
-            records = rows, returned_count = rows.Count, matched_count = matches,
-            next_cursor = next, next_offset = (long?)null,
-            order = descending ? "desc" : "asc",
-            status = reason is null && !loss ? "complete" : "partial",
-            truncated = reason is not null, truncated_reason = reason, truncated_note = reason ?? "",
-            requested_start = cursor.Start, requested_end = cursor.End,
-            known_missing_data = snapshot.HasMissingData, evicted = snapshot.Evicted,
-            persisted_dropped_blocks = snapshot.DroppedBlocks, persisted_dropped_bytes = snapshot.DroppedBytes,
-            effective_start = snapshot.Earliest is long first && snapshot.Latest is long last &&
-                first <= cursor.End && last >= cursor.Start ? (long?)Math.Max(first, cursor.Start) : null,
-            effective_end = snapshot.Earliest is long first2 && snapshot.Latest is long last2 &&
-                first2 <= cursor.End && last2 >= cursor.Start ? (long?)Math.Min(last2, cursor.End) : null,
-            end = cursor.End
-        }, 200);
+            await json(new
+            {
+                records = rows, returned_count = rows.Count, matched_count = matches,
+                next_cursor = next, next_offset = (long?)null,
+                order = descending ? "desc" : "asc",
+                status = reason is null && !loss ? "complete" : "partial",
+                truncated = reason is not null, truncated_reason = reason, truncated_note = reason ?? "",
+                requested_start = cursor.Start, requested_end = cursor.End,
+                known_missing_data = snapshot.HasMissingData, evicted = snapshot.Evicted,
+                persisted_dropped_blocks = snapshot.DroppedBlocks, persisted_dropped_bytes = snapshot.DroppedBytes,
+                effective_start = snapshot.Earliest is long first && snapshot.Latest is long last &&
+                    first <= cursor.End && last >= cursor.Start ? (long?)Math.Max(first, cursor.Start) : null,
+                effective_end = snapshot.Earliest is long first2 && snapshot.Latest is long last2 &&
+                    first2 <= cursor.End && last2 >= cursor.Start ? (long?)Math.Min(last2, cursor.End) : null,
+                end = cursor.End
+            }, 200);
+        }
+        catch
+        {
+            // The client never received the continuation. Release its resources now.
+            if (next is not null) DiscardCursor(next);
+            throw;
+        }
     }
 
     private void ClearCursors()
