@@ -16,6 +16,7 @@ public static class ReplayQuery
         public bool HasMissingData { get; init; }
         public long Revision { get; init; }
         public ReplaySegmentStore.Snapshot? Snapshot { get; init; }
+        public SerialCaptureService? CaptureGeneration { get; init; }
         public long DroppedBlocks { get; init; }
         public long DroppedBytes { get; init; }
     }
@@ -59,18 +60,21 @@ public static class ReplayQuery
 
     public static Range GetRange(MappingRuntime mapping, bool readOnly = false)
     {
+        var generation = mapping.Capture;
         bool owned;
         var store = readOnly ? Open(mapping, out owned, readOnly: true) : OpenWithPrune(mapping, out owned);
-        if (store is null) return new(null, null, 0, false);
+        if (store is null) return new(null, null, 0, false) { CaptureGeneration = generation };
         try
         {
             var snapshot = store.CaptureSnapshot(publishedOnly: readOnly);
+            if (readOnly && !ReferenceEquals(generation, mapping.Capture))
+                throw new IOException("Mapping capture changed during snapshot");
             var segments = snapshot.Segments;
             return new(segments.Count == 0 ? null : segments.Min(s => s.FirstUtcMs),
                 segments.Count == 0 ? null : segments.Max(s => s.LastUtcMs),
                 segments.Sum(s => s.SizeBytes), snapshot.Evicted)
             {
-                Snapshot = snapshot, HasMissingData = snapshot.Missing, Revision = snapshot.Revision,
+                Snapshot = snapshot, CaptureGeneration = generation, HasMissingData = snapshot.Missing, Revision = snapshot.Revision,
                 DroppedBlocks = snapshot.DroppedBlocks, DroppedBytes = snapshot.DroppedBytes
             };
         }
