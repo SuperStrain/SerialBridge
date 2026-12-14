@@ -240,10 +240,10 @@ public static class ReplayQuery
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>
     /// 查询窗口从 1 分钟起成倍回扩，直到凑满行数或到达有效历史起点。
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,
-        CancellationToken ct = default, Func<Line, bool>? filter = null, bool strict = false)
+        CancellationToken ct = default, Func<Line, bool>? filter = null, bool strict = false, Range? capturedRange = null)
     {
         if (count <= 0 || anchor == long.MinValue) return [];
-        var range = GetRange(mapping);
+        var range = capturedRange ?? GetRange(mapping);
         if (range.Earliest is not long earliest || anchor <= earliest) return [];
         long span = 60_000;
         long end = Math.Min(anchor - 1, range.Latest!.Value);
@@ -251,15 +251,23 @@ public static class ReplayQuery
         {
             ct.ThrowIfCancellationRequested();
             long start = Math.Max(earliest, end - Math.Min(span, end - earliest));
+            if (strict && range.Snapshot is { } snapshot)
+            {
+                // Jump over empty time spans using the captured index.
+                var candidates = snapshot.Segments.Where(x => x.FirstUtcMs <= end).ToArray();
+                if (candidates.Length == 0) return [];
+                var nearest = candidates.Max(x => Math.Min(end, x.LastUtcMs));
+                if (nearest < start) start = Math.Max(earliest, nearest - span);
+            }
             var lines = new Queue<Line>(Math.Min(count, 4096));
-            foreach (var line in Read(mapping, start, end, ct, strict: strict))
+            foreach (var line in Read(mapping, start, end, ct, strict: strict, snapshot: range.Snapshot))
             {
                 if (filter is not null && !filter(line)) continue;
                 if (lines.Count == count) lines.Dequeue();
                 lines.Enqueue(line);
             }
             if (lines.Count >= count || start == earliest) return lines.ToArray();
-            span = Math.Min(end - earliest, span > long.MaxValue / 4 ? long.MaxValue : span * 4);
+            span = Math.Min(end - earliest, Math.Max(end - start, span) > long.MaxValue / 4 ? long.MaxValue : Math.Max(end - start, span) * 4);
         }
     }
 
