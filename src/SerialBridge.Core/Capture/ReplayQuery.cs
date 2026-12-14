@@ -71,12 +71,14 @@ public static class ReplayQuery
         if (end < start) yield break;
         var store = Open(mapping, out var owned);
         if (store is null) yield break;
-        var config = mapping.Config.DataLog;
+        var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
         var decoder = encoding.GetDecoder();
         var line = new StringBuilder();
         long time = 0;
         string recordId = "";
+        bool knownStart = false;
+        bool splitLine = false;
         try
         {
             foreach (var record in store.Read(start, end, ct))
@@ -102,10 +104,16 @@ public static class ReplayQuery
                         yield return new(time, line.ToString().TrimEnd('\r'))
                         {
                             RecordId = recordId,
-                            Complete = chars[i] == '\n'
+                            Complete = chars[i] == '\n' && knownStart && !splitLine
                         };
                         line.Clear();
-                        if (chars[i] == '\n') continue;
+                        if (chars[i] == '\n')
+                        {
+                            knownStart = true;
+                            splitLine = false;
+                            continue;
+                        }
+                        splitLine = true;
                         time = record.UtcMs;
                         recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
                     }
