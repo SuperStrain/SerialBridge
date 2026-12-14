@@ -295,6 +295,18 @@ public sealed class ReplaySegmentStore : IDisposable
     public bool HasMissingData => _index.HasMissingData;
 
     public long Revision => _index.Revision;
+    public long DroppedBlocks => _index.DroppedBlocks;
+    public long DroppedBytes => _index.DroppedBytes;
+    public IReadOnlyList<ReplaySegmentIndex.Loss> GetLoss() => _index.GetLoss();
+
+    public void RecordLoss(long first, long last, long blocks, long bytes)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _index.RecordLoss(first, last, blocks, bytes);
+        }
+    }
 
     /// <summary>清理不属于任何现存映射的孤儿回溯目录（旧版本删除映射时
     /// 不清理所留）。仅删除目录名为 32 位十六进制映射 ID 且不在 liveIds
