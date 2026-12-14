@@ -76,7 +76,7 @@ public static class ReplayQuery
     }
 
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false)
     {
         if (end < start) yield break;
         var store = Open(mapping, out var owned);
@@ -91,8 +91,9 @@ public static class ReplayQuery
         bool splitLine = false;
         try
         {
-            foreach (var record in store.Read(start, end, ct))
+            foreach (var record in store.Read(start, end, ct, strict))
             {
+                onRawRecord?.Invoke(record.UtcMs, record.Data.Length);
                 if (config.Format == DataLogFormat.Hex)
                 {
                     yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
