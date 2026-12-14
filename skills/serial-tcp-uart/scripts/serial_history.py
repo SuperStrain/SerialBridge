@@ -54,6 +54,7 @@ def main():
     p.add_argument("--no-timestamp", action="store_true",
                    help="print raw line text without a timestamp prefix")
     p.add_argument("--capture")
+    p.add_argument("--overflow-file", help="save records omitted by stdout budget as JSONL")
     p.add_argument("--format", choices=["text", "json", "jsonl"], default="text")
     p.add_argument("--max-output-lines", type=int, default=2000)
     p.add_argument("--pagination", choices=["auto", "cursor", "offset"], default="auto")
@@ -185,7 +186,9 @@ def main():
                 return 2 if page.get("truncated") or page.get("status") == "partial" else 0
             params.update(cursor=next_cursor, pagination="cursor", offset=0)
     output = open(args.capture, "ab" if args.cursor or args.offset else "wb") if args.capture else None
-    remaining = args.max_output_bytes
+    overflow = None
+    overflow_path = args.overflow_file
+    remaining = args.max_output_bytes - (3 if args.format == "json" else 0)
     remaining_lines = args.max_output_lines
     truncated = False
     incomplete = False
@@ -196,8 +199,8 @@ def main():
         print(json.dumps(info, ensure_ascii=False), file=sys.stderr)
     try:
         while True:
-            # A server page is the smallest resumable unit. If the local budget
-            # drops rows, explicitly report that a server cursor skips those rows.
+            # Preserve all fetched rows that exceed the stdout budget. Server
+            # cursors resume after the entire fetched page, not the printed prefix.
             if not output:
                 params["limit"] = min(args.limit, remaining_lines)
                 if remaining >= 4096:
@@ -224,7 +227,22 @@ def main():
                 else:
                     truncated = True
                     omitted += 1
-            metadata(page, local_omitted_records=omitted)
+                    if not output:
+                        if overflow is None:
+                            if overflow_path:
+                                overflow = open(overflow_path, "xb")
+                            else:
+                                import tempfile
+                                fd, overflow_path = tempfile.mkstemp(prefix="serialbridge-overflow-", suffix=".jsonl")
+                                overflow = os.fdopen(fd, "wb")
+                        overflow.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+            if overflow:
+                overflow.flush()
+            if output:
+                output.flush()
+            metadata(page, local_omitted_records=omitted,
+                     overflow_file=overflow_path if overflow else None,
+                     capture_file=args.capture if output else None)
             cursor = page.get("next_cursor")
             offset = page.get("next_offset")
             if not cursor and offset is None:
@@ -247,6 +265,8 @@ def main():
     finally:
         if output:
             output.close()
+        if overflow:
+            overflow.close()
     if args.format == "json":
         print(json.dumps(collected, ensure_ascii=False, separators=(",", ":")))
     return 2 if incomplete or truncated else 0
