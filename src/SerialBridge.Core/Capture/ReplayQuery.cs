@@ -83,6 +83,16 @@ public static class ReplayQuery
         if (store is null) yield break;
         var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
+        if (strict)
+        {
+            try
+            {
+                foreach (var item in ReadByteAnchored(store, start, end, config.Format, encoding, ct, onRawRecord))
+                    yield return item;
+            }
+            finally { if (owned) store.Dispose(); }
+            yield break;
+        }
         var decoder = encoding.GetDecoder();
         var line = new StringBuilder();
         long time = 0;
@@ -134,6 +144,70 @@ public static class ReplayQuery
             if (line.Length > 0) yield return new(time, line.ToString()) { RecordId = recordId, Complete = false };
         }
         finally { if (owned) store.Dispose(); }
+    }
+
+    private static IEnumerable<Line> ReadByteAnchored(ReplaySegmentStore store, long start, long end,
+        DataLogFormat format, Encoding encoding, CancellationToken ct, Action<long, int>? onRawRecord)
+    {
+        const int MaxLineBytes = 16384;
+        using var line = new MemoryStream(MaxLineBytes + 4);
+        long time = 0;
+        string recordId = "";
+        bool knownStart = false;
+        bool splitLine = false;
+        {
+            foreach (var record in store.Read(start, end, ct, strict: true))
+            {
+                onRawRecord?.Invoke(record.UtcMs, record.Data.Length);
+                if (format == DataLogFormat.Hex)
+                {
+                    yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
+                        Convert.ToHexString(record.Data)) { RecordId = $"{record.SegmentId:N}:{record.FileOffset}:0" };
+                    continue;
+                }
+                if (record.Direction != 0) continue;
+                for (int i = 0; i < record.Data.Length; i++)
+                {
+                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                    byte value = record.Data[i];
+                    if (line.Length == 0)
+                    {
+                        time = record.UtcMs;
+                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                    }
+                    if (value == (byte)'\n')
+                    {
+                        yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r'))
+                        {
+                            RecordId = recordId,
+                            Complete = knownStart && !splitLine
+                        };
+                        line.SetLength(0);
+                        knownStart = true;
+                        splitLine = false;
+                        continue;
+                    }
+                    if (line.Length >= MaxLineBytes)
+                    {
+                        // Keep incomplete fragments bounded. Decode a fragment
+                        // with its own fallback; a split multibyte character
+                        // can be replaced, so never mark it as complete.
+                        yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length))
+                        {
+                            RecordId = recordId, Complete = false
+                        };
+                        line.SetLength(0);
+                        splitLine = true;
+                        time = record.UtcMs;
+                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                    }
+                    line.WriteByte(value);
+                }
+            }
+            if (line.Length > 0)
+                yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length))
+                { RecordId = recordId, Complete = false };
+        }
     }
 
     /// <summary>存在分段数据覆盖的本地日期（升序去重），供导出对话框的日期下拉使用。</summary>
