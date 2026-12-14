@@ -335,7 +335,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (path == "/api/v1/history/range")
         {
             var r = ReplayQuery.GetRange(mapping);
-            var gaps = ReplayQuery.GetGaps(mapping);
+            var gaps = ReplayQuery.GetGaps(mapping, capturedRange: r);
             await json(new
             {
                 mapping_id = mapping.Config.Id,
@@ -351,7 +351,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 dropped_blocks = mapping.Capture?.DroppedBlocks ?? 0,
                 persisted_dropped_blocks = r.DroppedBlocks,
                 persisted_dropped_bytes = r.DroppedBytes,
-                loss_intervals = ReplayQuery.GetLoss(mapping).Select(l => new
+                loss_intervals = (r.Snapshot?.LossIntervals ?? Array.Empty<SerialBridge.Core.Capture.ReplaySegmentIndex.Loss>()).Select(l => new
                 {
                     first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs,
                     blocks = l.Blocks, bytes = l.Bytes
@@ -939,7 +939,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }),
             persisted_dropped_blocks = available.DroppedBlocks,
             persisted_dropped_bytes = available.DroppedBytes,
-            loss_intervals = ReplayQuery.GetLoss(mapping).Where(l => l.FirstUtcMs <= end && l.LastUtcMs >= start)
+            loss_intervals = (available.Snapshot?.LossIntervals ?? Array.Empty<SerialBridge.Core.Capture.ReplaySegmentIndex.Loss>()).Where(l => l.FirstUtcMs <= end && l.LastUtcMs >= start)
                 .Select(l => new { first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs, blocks = l.Blocks, bytes = l.Bytes }),
             counting_method = "complete_lines; literal keyword matches counted once per line; inclusive requested range"
         }, 200);
