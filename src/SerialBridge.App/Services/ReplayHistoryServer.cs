@@ -420,7 +420,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
         try
         {
-            foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token, strict: true))
+            foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token, strict: true, snapshot: available.Snapshot))
             {
                 // 正则逐行执行（每行最长 200 ms），取消只在记录之间被观察到；逐行检查让
                 // 30 秒上限对响应时间同样有效（Skill 脚本等待响应的上限是 35 秒）。
@@ -634,7 +634,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
+                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true, snapshot: available.Snapshot), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
             };
         }
 
@@ -781,7 +781,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 var preceding = new Queue<ReplayQuery.Line>();
                 if (available.Earliest is long start && available.Latest is long end)
                 {
-                    foreach (var line in ReplayQuery.Read(mapping, start, end, ct, strict: true))
+                    foreach (var line in ReplayQuery.Read(mapping, start, end, ct, strict: true, snapshot: available.Snapshot))
                     {
                         ct.ThrowIfCancellationRequested();
                         if (!found)
@@ -857,7 +857,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             // Raw and decoded counters observe exactly the same segment traversal.
             foreach (var line in ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), ct,
-                (utc, length) => raw[Bucket(utc)] += length, strict: true))
+                (utc, length) => raw[Bucket(utc)] += length, strict: true, snapshot: available.Snapshot))
             {
                 ct.ThrowIfCancellationRequested();
                 int bucket = Bucket(line.UtcMs);
