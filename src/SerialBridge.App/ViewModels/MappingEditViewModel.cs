@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using SerialBridge.App.Services;
 using SerialBridge.Core.Config;
+using SerialBridge.Core.Management;
 using SerialBridge.Core.Models;
 
 namespace SerialBridge.App.ViewModels;
@@ -57,6 +58,10 @@ public partial class MappingEditViewModel : ObservableObject
 
     public bool Confirmed { get; private set; }
 
+    /// <summary>编辑来源映射的 Id（新增时为 Guid.Empty）；用于判断当前映射是否
+    /// 持有与历史日志 API 冲突端点的优先权。</summary>
+    public Guid OriginalId { get; } = Guid.Empty;
+
     public MappingEditViewModel(MappingConfig? source)
     {
         RefreshPortList();
@@ -67,6 +72,7 @@ public partial class MappingEditViewModel : ObservableObject
         if (source is not null)
         {
             Title = "编辑映射";
+            OriginalId = source.Id;
             var c = source;
             _name = c.Name;
             _portName = c.PortName;
@@ -150,6 +156,14 @@ public partial class MappingEditViewModel : ObservableObject
             return Fail("自动重连间隔应在 0.5 – 60 秒之间。");
         if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 64 or > 102400)
             return Fail("容量上限应在 64 – 102400 MB 之间。");
+
+        // 历史日志 API 端点冲突：阻止配置出与历史服务冲突的监听端口。
+        // 升级场景下因冲突而未启动历史服务时，持有该端点的原有映射保持优先权，
+        // 可正常编辑保存；其余映射（含新增）一律阻止并提示调整端口。
+        var historyIp = ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote);
+        if (ListenEndpoints.Conflicts(ListenIp, port, historyIp, AppServices.Settings.General.ReplayApiPort)
+            && AppServices.HistoryBlockedMappingId != OriginalId)
+            return Fail($"TCP 端口 {port} 已被历史日志 API（日志回溯）使用，请改用其他端口。");
 
         return new MappingConfig
         {

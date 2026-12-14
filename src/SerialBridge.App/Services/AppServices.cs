@@ -30,6 +30,15 @@ public static class AppServices
     private static LanDiscoverySwitch? _discoverySwitch;
     private static ReplayHistoryServer? _historyServer;
 
+    /// <summary>历史服务因与已保存映射端点冲突而未启动时的原因（null = 无冲突）。</summary>
+    public static string? HistoryBlockedReason { get; private set; }
+    /// <summary>持有冲突端点优先权的映射 Id（编辑该映射时允许保持其原有端口）。</summary>
+    public static Guid? HistoryBlockedMappingId { get; private set; }
+    /// <summary>历史服务是否已完成监听绑定（异步绑定重试成功后为 true）。</summary>
+    public static bool HistoryServerBound => _historyServer?.IsBound == true;
+    /// <summary>历史服务绑定最终失败的原因（重试耗尽；null = 未失败）。</summary>
+    public static string? HistoryServerBindError => _historyServer?.BindError;
+
     public static AppSettings Settings { get; private set; } = new();
     public static ConfigStore ConfigStore { get; private set; } = new();
     public static MappingManager Manager { get; private set; } = new();
@@ -81,9 +90,25 @@ public static class AppServices
                 // 此时映射尚未恢复，直接保存已加载的配置，避免覆盖映射列表。
                 ConfigStore.Save(Settings);
             }
-            _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
-                Settings.General.ReplayApiRemote);
-            _historyServer.Start();
+            // 历史服务让位于已保存的串口映射：升级老用户可能存在与默认 8765
+            // 冲突的映射端点（无论是否自动运行），原有映射端点优先。
+            if (ListenEndpoints.FindHistoryConflict(Settings.Mappings,
+                    Settings.General.ReplayApiPort, Settings.General.ReplayApiRemote) is { } conflict)
+            {
+                HistoryBlockedReason =
+                    $"端口 {Settings.General.ReplayApiPort} 与映射「{conflict.Name}」" +
+                    $"（{conflict.ListenIp}:{conflict.ListenPort}）冲突，历史日志服务未启动。";
+                HistoryBlockedMappingId = conflict.Id;
+                LogX.Warn("历史日志服务未启动：" + HistoryBlockedReason + " 调整端口后重启应用生效。");
+            }
+            else
+            {
+                HistoryBlockedReason = null;
+                HistoryBlockedMappingId = null;
+                _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
+                    Settings.General.ReplayApiRemote);
+                _historyServer.Start();
+            }
         }
         catch (Exception ex) { LogX.Warn("历史日志服务启动失败：" + ex.Message); }
         _initialized = true;

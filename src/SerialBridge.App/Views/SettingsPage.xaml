@@ -95,6 +95,9 @@
 
             <TextBlock Text="日志回溯" FontSize="14" FontWeight="SemiBold" Margin="0,16,0,8"
                        Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+            <TextBlock Text="{Binding HistoryServerStatusText}" FontSize="11.5" Margin="0,0,0,8"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
             <Border Style="{StaticResource SettingsRowStyle}">
                 <Grid>
                     <StackPanel>

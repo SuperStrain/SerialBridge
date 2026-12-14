@@ -140,23 +140,40 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
     }
 
+    /// <summary>监听绑定是否已成功（异步绑定重试完成后置位）。</summary>
+    public volatile bool IsBound;
+    /// <summary>绑定重试耗尽后的最终失败原因（null = 未失败）。</summary>
+    public volatile string? BindError;
+
     public void Start()
     {
         // 端口被占时有限重试（异步，不阻塞启动）：覆盖强杀后旧监听句柄短暂
         // 存活的竞态。监听套接字保持默认独占语义——两个实例不会共享端口。
+        // 重试耗尽后明确记录失败（IsBound=false + BindError），设置页如实反映，
+        // 不静默失败，也不影响串口映射等其他功能。
         _worker = Task.Run(async () =>
         {
+            SocketException? lastBindError = null;
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
                     _listener = new TcpListener(_remote ? IPAddress.Any : IPAddress.Loopback, _port);
                     _listener.Start();
+                    IsBound = true;
                     break;
                 }
-                catch (SocketException ex) when (attempt < 9 &&
+                catch (SocketException ex) when (
                     ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AddressNotAvailable)
                 {
+                    lastBindError = ex;
+                    if (attempt >= 9)
+                    {
+                        BindError = $"端口 {_port} 绑定失败：{ex.Message}（端口被占用，重试 9 次未成功）";
+                        LogX.Error("历史日志服务：" + BindError);
+                        _listener = null;
+                        return;
+                    }
                     _listener = null;
                     if (attempt == 0)
                         LogX.Warn($"历史日志服务端口 {_port} 暂被占用，重试绑定中（最多约 5 秒）…");

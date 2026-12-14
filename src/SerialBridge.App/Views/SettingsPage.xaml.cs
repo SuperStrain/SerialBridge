@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using SerialBridge.App.Services;
 using SerialBridge.App.ViewModels;
 using SerialBridge.Core.Logging;
+using SerialBridge.Core.Management;
 using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
@@ -18,6 +19,7 @@ public partial class SettingsPage : UserControl
     public SettingsPage()
     {
         InitializeComponent();
+        _viewModel.RefreshHistoryStatusLater();
         _viewModel.AutoCheckUpdates = AppServices.Settings.General.AutoCheckUpdates;
         DataContext = _viewModel;
     }
@@ -116,6 +118,27 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     }
     public string LogDirText => LogService.LogDir;
 
+    /// <summary>历史日志服务的实际运行状态（区别于配置面：绑定失败/端口冲突时如实显示未运行）。</summary>
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
+    private string _historyServerStatusText = ComputeHistoryServerStatus();
+
+    private static string ComputeHistoryServerStatus()
+    {
+        if (AppServices.HistoryBlockedReason is { } blocked)
+            return "未运行：" + blocked + "（调整端口后重启应用生效）";
+        if (AppServices.HistoryServerBindError is { } error)
+            return "未运行：" + error + "（解除占用后重启应用生效）";
+        if (AppServices.HistoryServerBound)
+            return $"运行中（实际监听 {ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote)}:{AppServices.Settings.General.ReplayApiPort}）";
+        return "启动中…";
+    }
+
+    public async void RefreshHistoryStatusLater()
+    {
+        await System.Threading.Tasks.Task.Delay(5500);   // 覆盖最多 5 秒的绑定重试窗口
+        HistoryServerStatusText = ComputeHistoryServerStatus();
+    }
+
     /// <summary>日志回溯默认存储根：未单独指定目录的映射共用此处。</summary>
     public string ReplayDirText => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -197,6 +220,21 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
     partial void OnReplayApiRemoteChanged(bool value)
     {
         if (_synchronizingReplayApi) return;
+        // 远程开关改变实际绑定范围（全部网卡 ↔ 仅回环）：与已保存映射冲突时拒绝。
+        var histIp = ListenEndpoints.HistoryBindIp(value);
+        var conflict = ListenEndpoints.FindHistoryConflict(AppServices.Settings.Mappings,
+            _general.ReplayApiPort, value);
+        if (conflict is not null)
+        {
+            MessageBox.Show(
+                $"无法开启该访问范围：端口 {_general.ReplayApiPort} 与映射「{conflict.Name}」" +
+                $"（{conflict.ListenIp}:{conflict.ListenPort}）冲突。请先调整映射或历史端口。",
+                "设置", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _synchronizingReplayApi = true;
+            try { ReplayApiRemote = !value; }
+            finally { _synchronizingReplayApi = false; }
+            return;
+        }
         _general.ReplayApiRemote = value;
         AppServices.SaveSettingsSafe();
         OnPropertyChanged(nameof(ReplayApiInfoText));
@@ -209,6 +247,19 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
         {
             if (_general.ReplayApiPort != port)
             {
+                // 历史端口与已保存的串口映射冲突时拒绝修改（原有映射端点优先）。
+                var conflict = ListenEndpoints.FindHistoryConflict(AppServices.Settings.Mappings, port, _general.ReplayApiRemote);
+                if (conflict is not null)
+                {
+                    MessageBox.Show(
+                        $"端口 {port} 与映射「{conflict.Name}」（{conflict.ListenIp}:{conflict.ListenPort}）冲突，" +
+                        "历史日志服务将无法启动。请改用其他端口。",
+                        "设置", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    _synchronizingReplayApi = true;
+                    try { ReplayApiPortText = _general.ReplayApiPort.ToString(); }
+                    finally { _synchronizingReplayApi = false; }
+                    return;
+                }
                 _general.ReplayApiPort = port;
                 AppServices.SaveSettingsSafe();
                 OnPropertyChanged(nameof(ReplayApiInfoText));
