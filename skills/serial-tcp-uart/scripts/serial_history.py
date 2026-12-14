@@ -51,6 +51,12 @@ def main():
     p.add_argument("--no-timestamp", action="store_true",
                    help="print raw line text without a timestamp prefix")
     p.add_argument("--capture")
+    p.add_argument("--format", choices=["text", "json", "jsonl"], default="text")
+    p.add_argument("--max-output-lines", type=int, default=2000)
+    p.add_argument("--pagination", choices=["auto", "cursor", "offset"], default="auto")
+    p.add_argument("--cursor")
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--one-page", action="store_true")
     p.add_argument("--token", help="access token or $SERIALBRIDGE_HISTORY_TOKEN")
     p.add_argument("--max-output-bytes", type=int, default=65536)
     args = p.parse_args()
@@ -60,7 +66,7 @@ def main():
     if not args.https and args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: plaintext HTTP over LAN; use --https via an encrypted tunnel on untrusted networks",
               file=sys.stderr)
-    if args.max_output_bytes < 1:
+    if args.max_output_bytes < 1 or args.max_output_lines < 1 or args.offset < 0:
         p.error("invalid output limit")
     params = {}
     if args.mapping_id:
@@ -72,7 +78,7 @@ def main():
     if args.keyword and len(args.keyword.encode()) > 256:
         p.error("keyword too long")
 
-    def request(action, query):
+    def request(action, query, optional=False):
         scheme = "https" if args.https else "http"
         url = f"{scheme}://{args.host}:{args.api_port}/api/v1/history/{action}?" + urllib.parse.urlencode(query)
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
@@ -82,6 +88,8 @@ def main():
                     return json.load(response)
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace").strip()
+                if optional and exc.code == 404:
+                    return None
                 if exc.code == 429 and attempt < 3:
                     try:
                         delay = float(exc.headers.get("Retry-After", "1"))
@@ -109,7 +117,10 @@ def main():
         print("No available history", file=sys.stderr)
         return 0
     end = utc_ms(args.end) if args.end else (int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) if args.anchor == "now" else available["latest_utc_ms"])
-    if args.last:
+    if args.cursor:
+        start = utc_ms(args.start) if args.start else None
+        end = utc_ms(args.end) if args.end else None
+    elif args.last:
         unit = args.last[-1]
         multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit)
         if not multiplier:
@@ -122,9 +133,24 @@ def main():
         if not args.start:
             p.error("specify --start or --last")
         start = utc_ms(args.start)
-    if start > end:
+    if start is not None and end is not None and start > end:
         p.error("invalid range")
-    params.update(start=start, end=end, limit=args.limit, offset=0)
+    params.update(limit=args.limit, offset=args.offset)
+    if start is not None:
+        params["start"] = start
+    if end is not None:
+        params["end"] = end
+    if args.action in ("read", "search"):
+        if args.cursor:
+            params.update(pagination="cursor", cursor=args.cursor, offset=0)
+        elif args.pagination == "cursor":
+            params["pagination"] = "cursor"
+        elif args.pagination == "auto" and args.offset == 0:
+            capabilities = request("capabilities", {}, optional=True)
+            if capabilities and "cursor" in capabilities.get("pagination", []):
+                params["pagination"] = "cursor"
+        if params.get("pagination") == "cursor" and args.offset:
+            p.error("cursor pagination cannot use offset")
     if args.keyword:
         params["keyword"] = args.keyword
     if args.regex:
@@ -137,46 +163,69 @@ def main():
         result = request(args.action, params)
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result.get("truncated") or result.get("status") == "partial" else 0
-    output = open(args.capture, "wb") if args.capture else None
+    output = open(args.capture, "ab" if args.cursor or args.offset else "wb") if args.capture else None
     remaining = args.max_output_bytes
+    remaining_lines = args.max_output_lines
     truncated = False
+    incomplete = False
+    collected = []
+    def metadata(page, **extra):
+        info = {k: v for k, v in page.items() if k != "records"}
+        info.update(extra)
+        print(json.dumps(info, ensure_ascii=False), file=sys.stderr)
     try:
         while True:
+            # A server page is the smallest resumable unit. If the local budget
+            # drops rows, explicitly report that a server cursor skips those rows.
+            if not output:
+                params["limit"] = min(args.limit, remaining_lines)
+                if remaining >= 4096:
+                    params["max_bytes"] = min(args.max_bytes or 524288, remaining)
             page = request(args.action, params)
+            omitted = 0
             for row in page["records"]:
-                if args.no_timestamp:
+                if args.format in ("json", "jsonl"):
+                    data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                elif args.no_timestamp:
                     data = (row["text"] + "\n").encode("utf-8")
                 else:
                     stamp = dt.datetime.fromtimestamp(row["utc_ms"] / 1000, dt.timezone.utc).isoformat()
                     data = (f"[{stamp}] {row['text']}\n").encode("utf-8")
                 if output:
                     output.write(data)
-                if len(data) <= remaining:
-                    sys.stdout.buffer.write(data)
+                if len(data) <= remaining and remaining_lines > 0 and not truncated:
+                    if args.format == "json":
+                        collected.append(row)
+                    else:
+                        sys.stdout.buffer.write(data)
                     remaining -= len(data)
+                    remaining_lines -= 1
                 else:
                     truncated = True
-                    remaining = 0
+                    omitted += 1
+            metadata(page, local_omitted_records=omitted)
+            cursor = page.get("next_cursor")
             offset = page.get("next_offset")
-            if offset is None:
-                if page.get("truncated"):
-                    # 服务端查询超时且没有可续读的位置（truncated 与 next_offset 为空同时出现）
-                    raise RuntimeError("server-side query timed out before returning any records for this page; "
-                                       "narrow the time range or simplify the keyword")
+            if not cursor and offset is None:
+                incomplete = bool(page.get("truncated") or page.get("status") == "partial")
                 break
-            if not output and remaining == 0:
-                truncated = True
+            if args.one_page or (not output and (truncated or remaining_lines == 0 or remaining < 4096)):
+                incomplete = True
                 break
-            if offset <= params["offset"]:
-                raise RuntimeError("server-side query made no progress (timed out); "
-                                   "narrow the time range or simplify the keyword")
-            params["offset"] = offset
+            if cursor:
+                if cursor == params.get("cursor"):
+                    raise RuntimeError("cursor made no progress")
+                params.update(cursor=cursor, pagination="cursor", offset=0)
+            elif offset <= params.get("offset", 0):
+                raise RuntimeError("offset made no progress")
+            else:
+                params["offset"] = offset
     finally:
         if output:
             output.close()
-    if truncated:
-        print("Output truncated; use --capture for complete results.", file=sys.stderr)
-    return 0
+    if args.format == "json":
+        print(json.dumps(collected, ensure_ascii=False, separators=(",", ":")))
+    return 2 if incomplete or truncated else 0
 
 
 if __name__ == "__main__":
