@@ -42,7 +42,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     private static readonly TimeSpan CursorLifetime = TimeSpan.FromSeconds(60);
     private Timer? _cursorTimer;
 
-    private sealed record SearchRow(ReplayQuery.Line Line, bool IsMatch);
+    private sealed record SearchRow(ReplayQuery.Line Line, bool IsMatch, bool Emit = true);
 
     private sealed class HistoryCursor : IDisposable
     {
@@ -244,7 +244,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
-                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context" }
+                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches" }
             }, 200);
             return;
         }
@@ -320,7 +320,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         if ((path.EndsWith("/read") || path.EndsWith("/search")) &&
             (q["pagination"] == "cursor" || q["cursor"] is not null ||
-             (path.EndsWith("/search") && (q["before_lines"] is not null || q["after_lines"] is not null))))
+             (path.EndsWith("/search") && (q["before_lines"] is not null || q["after_lines"] is not null || q["max_matches"] is not null))))
         {
             await WriteCursorPageAsync(mapping, path, q, available, json);
             return;
@@ -463,13 +463,13 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             while (pending.Count > before)
             {
                 var entry = pending.Dequeue();
-                if (entry.Covered) yield return entry.Row;
+                yield return entry.Row with { Emit = entry.Covered };
             }
         }
         while (pending.Count > 0)
         {
             var entry = pending.Dequeue();
-            if (entry.Covered) yield return entry.Row;
+            yield return entry.Row with { Emit = entry.Covered };
         }
     }
 
@@ -479,7 +479,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (q["offset"] is not (null or "0"))
         { await json(new { error = "cursor_offset_conflict" }, 400); return; }
 
-        string[] signatureKeys = ["keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines"];
+        string[] signatureKeys = ["keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines", "max_matches"];
         string signature = JsonSerializer.Serialize(new
         {
             path, format = mapping.Config.DataLog.Format, encoding = mapping.Config.DataLog.TextEncoding,
@@ -539,7 +539,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = SelectContext(ReplayQuery.Read(mapping, start, end, lifetime.Token), match, before, after).GetEnumerator()
+                Reader = SelectContext(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token), match, before, after).GetEnumerator()
             };
         }
 
@@ -549,6 +549,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         bool countOnly = q["count_only"] is "1" or "true";
         var rows = new List<object>();
         long matches = 0;
+        int maxMatches = int.TryParse(q["max_matches"], out var mm) ? Math.Clamp(mm, 1, 1000000) : 1000000;
         int bytes = 0;
         string? reason = null, next = null;
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
@@ -565,6 +566,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 }
                 var selected = cursor.Pending!;
                 var line = selected.Line;
+                if (!selected.Emit) { cursor.Pending = null; continue; }
+                if (selected.IsMatch && matches >= maxMatches) { reason = "match_limit"; break; }
                 if (countOnly) { if (selected.IsMatch) matches++; cursor.Pending = null; continue; }
                 var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete,
                     text = line.Text, is_match = selected.IsMatch, text_with_timestamp = timestamp ? ReplayQuery.Format(line, true) : null };
@@ -588,7 +591,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             cursor.Dispose();
             throw;
         }
-        if (reason is "page_limit" or "response_limit" or "query_timeout" or "record_too_large")
+        if (reason is "page_limit" or "response_limit" or "query_timeout" or "record_too_large" or "match_limit")
         {
             next = SaveCursor(cursor);
             if (next is null) reason = "cursor_capacity";
