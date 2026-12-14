@@ -45,6 +45,8 @@ def main():
     p.add_argument("--after-lines", type=int)
     p.add_argument("--buckets", type=int)
     p.add_argument("--max-bytes", type=int)
+    p.add_argument("--max-matches", type=int)
+    p.add_argument("--max-records", type=int)
     p.add_argument("--regex", action="store_true",
                    help="treat --keyword as a regular expression")
     p.add_argument("--case-sensitive", action="store_true")
@@ -100,7 +102,7 @@ def main():
                 raise SystemExit(f"request failed ({exc.code}): {detail}") from None
 
     for key in ("keywords", "exclude", "operator", "record_id", "utc_ms",
-                "before", "before_lines", "after_lines", "buckets", "max_bytes"):
+                "before", "before_lines", "after_lines", "buckets", "max_bytes", "max_matches", "max_records"):
         value = getattr(args, key)
         if value is not None:
             params[key] = value
@@ -113,9 +115,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return 2 if isinstance(result, dict) and (result.get("truncated") or result.get("status") == "partial") else 0
     available = request("range", params)
-    if available["earliest_utc_ms"] is None:
+    if not args.cursor and available["earliest_utc_ms"] is None:
         print("No available history", file=sys.stderr)
-        return 0
+        return 2 if available.get("known_missing_data") or available.get("evicted") else 0
     end = utc_ms(args.end) if args.end else (int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) if args.anchor == "now" else available["latest_utc_ms"])
     if args.cursor:
         start = utc_ms(args.start) if args.start else None
@@ -124,7 +126,7 @@ def main():
         unit = args.last[-1]
         multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit)
         if not multiplier:
-            p.error("--last requires s, m or h")
+            p.error("--last requires s, m, h or d")
         duration = int(args.last[:-1])
         if duration <= 0:
             p.error("--last must be positive")
@@ -159,10 +161,21 @@ def main():
         params["case"] = "1"
     if args.action == "search" and not (args.keyword or args.keywords):
         p.error("--keyword required")
-    if args.action == "stats" or args.count_only:
+    if args.action == "stats":
         result = request(args.action, params)
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result.get("truncated") or result.get("status") == "partial" else 0
+    if args.count_only:
+        total = 0
+        while True:
+            page = request(args.action, params)
+            total += page.get("matched_count") or 0
+            next_cursor = page.get("next_cursor")
+            if not next_cursor or args.one_page:
+                page["matched_count"] = total
+                print(json.dumps(page, ensure_ascii=False))
+                return 2 if page.get("truncated") or page.get("status") == "partial" else 0
+            params.update(cursor=next_cursor, pagination="cursor", offset=0)
     output = open(args.capture, "ab" if args.cursor or args.offset else "wb") if args.capture else None
     remaining = args.max_output_bytes
     remaining_lines = args.max_output_lines
