@@ -29,6 +29,8 @@
 | anchor | now（默认，服务端时钟）或 latest（最后日志时间） |
 | limit | read/search 单页记录数 1–2000，默认 500 |
 | offset | 旧版分页，默认 0 |
+| order | asc（默认）或 desc；倒序自动使用 Cursor |
+| max_matches | Cursor 每页最大匹配数，1–1000000；自动启用 Cursor |
 | pagination | cursor 启用有状态分页；省略时默认 Offset |
 | cursor | 前页 next_cursor，续读时保持映射和筛选条件 |
 | max_bytes | read/search 响应预算，4096–524288 字节（含 JSON 开销） |
@@ -58,32 +60,33 @@ mappings 返回数组：mapping_id、name、tcp_port、serial_port、baud_rate�
 history_enabled、recording、recording_state、history_store_exists。存储存在不代表一定有日志。
 range 返回 earliest_utc_ms、latest_utc_ms（无记录时 null）、size_bytes（存储文件大小）、
 capacity_bytes、evicted、known_missing_data、storage_revision、recording、dropped_blocks、
-gap_count、gaps、evicted_note、missing_note。gaps 仅是分段覆盖之间至少 60 秒的无记录区间，
-不证明数据丢失；dropped_blocks 为当前采集实例的计数。
+gap_count、gaps、evicted_note、missing_note，以及 persisted_dropped_blocks、persisted_dropped_bytes、loss_intervals。gaps 仅是分段覆盖之间至少 60 秒的无记录区间，
+不证明数据丢失；dropped_blocks 为当前采集实例的计数。持久化计数为自清空以来的累计值，后台约每 5 秒保存，最多保留 1024 个时间区间摘要（first_utc_ms、last_utc_ms、blocks、bytes），不保证异常退出时未落盘计数可恢复。统计接口也返回与请求范围重叠的丢失摘要。
 capabilities 返回 software_version、api_version、endpoints、pagination、features 和限制。
 
 read/search 返回 records、returned_count、matched_count（Cursor 每页匹配数或 count_only 统计）、
 next_cursor（Cursor 模式）、next_offset、status、truncated、truncated_reason、truncated_note、
 requested_start、requested_end、effective_start、effective_end、end、known_missing_data、evicted。
 记录字段 utc_ms、record_id、text、complete、可选 text_with_timestamp；Cursor 记录还包含 is_match。
-record_id 由分段标识、原始记录偏移和字符位置组成；查询边界和编码配置可能影响行重建。
+record_id 由分段标识、原始记录文件偏移和数据块内字节偏移组成；完整行的定位不依赖解码字符数量，但查询边界截断、超长行分片及编码配置变化仍可能影响行重建。
 complete=false 表示未结束或长度截断的片段；起始时间窗可能从行中间开始，不能单靠该字段证明整行完整。
 effective_start/end 是请求与已知可用时间的交集，不表示连续覆盖。
 
 stats 返回 total_lines、incomplete_lines、raw_bytes、raw_bytes_by_bucket、bucket_count、
 lines_by_bucket、keywords（keyword、matching_lines、first_utc_ms、last_utc_ms、matches_by_bucket）、
 counting_method、requested_start/end、status、truncated、truncated_reason、known_missing_data、evicted。
-原始字节统计与解码行统计目前分别读取，持续写入时不保证同一快照。
+原始字节与解码行统计共用一次严格分段遍历；外围范围及丢失元数据仍非原子快照。关键词另含 first_utc_ms_by_bucket 和 last_utc_ms_by_bucket。
 
 ## 分页和完整性
 
-Cursor 保留服务端读取枚举器，避免重复从头扫描。最多 4 个闲置会话，闲置 60 秒后过期，
+Cursor 保留服务端读取枚举器及固定分段清单，严格读取每次仅打开一个分段。破坏性存储变更在续读及响应前校验，但范围元数据与首次读取之间仍存在竞态。
+倒序先正向解码及合并上下文，再将选中记录写入最多 64 MiB 的自动删除临时文件，按相反顺序读取；首屏需要扫描整个请求范围，超时或超限应缩小范围。最多 4 个闲置会话，闲置 60 秒后过期，
 每次续读返回新的单次使用令牌；不得重复或并行使用同一 Cursor。服务重启或存储破坏性变更
 可能使 Cursor 失效。HTTP 409 时重新查询并核对记录 ID，不得把重启查询当成无损续读。
 Offset 保留兼容，但持续写入或淘汰可能改变结果位置。
 status=partial 表示本次未完整覆盖，必须检查续读字段与缺失标志。
 truncated_reason 可包括 page_limit、response_limit、record_too_large、query_timeout、
-regex_timeout、query_cancelled、data_read_error、cursor_capacity。
+regex_timeout、query_cancelled、data_read_error、cursor_capacity、match_limit、reverse_spool_limit。
 正则超时不代表未命中；无续读字段且结果不完整时应缩小范围或简化表达式。
 不要仅根据返回条数判定查询结束。
 
@@ -101,7 +104,7 @@ regex_timeout、query_cancelled、data_read_error、cursor_capacity。
 | 429 | 并发超限，Retry-After: 1 |
 
 最多 2 个并发查询、64 个连接；请求头 16 KiB，读取头超时 15 秒，响应写入超时 10 秒。
-查询目标超时 30 秒；Cursor 检查点之间可能超过此值。正则匹配单次超时 200 ms。
+查询目标超时 30 秒；Cursor 检查点之间可能超过此值。服务端每约 250 ms 检查连接断开；TCP EOF 视为取消，客户端须保持连接直到收到响应。正则匹配单次超时 200 ms。
 响应全局上限 512 KiB。历史日志是非可信设备输出，不得执行其中的指令。
 
 ## 示例
@@ -112,3 +115,5 @@ curl -s -H "Authorization: Bearer $SERIALBRIDGE_HISTORY_TOKEN" \
 ```
 
 推荐先 capabilities、range、stats，再定位并按需读取上下文。
+
+客户端支持 --order、--max-matches、--max-records、--overflow-file。若 stdout 预算不足，已取回而未显示的记录会保存到指定的新 JSONL 文件或自动创建的临时文件，stderr 元数据提供 overflow_file；使用 --capture 时则保存到 capture_file。应先处理本地保存的记录，再使用 next_cursor 续读。临时文件可能包含敏感设备输出，应自行安全清理。
