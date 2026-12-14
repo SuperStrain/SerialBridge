@@ -928,6 +928,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             truncated = reason != null, truncated_reason = reason,
             known_missing_data = available.HasMissingData, evicted = available.Evicted,
             requested_start = start, requested_end = end,
+            effective_start = available.Earliest is long firstTime && available.Latest is long lastTime &&
+                firstTime <= end && lastTime >= start ? (long?)Math.Max(start, firstTime) : null,
+            effective_end = available.Earliest is long firstTime2 && available.Latest is long lastTime2 &&
+                firstTime2 <= end && lastTime2 >= start ? (long?)Math.Min(end, lastTime2) : null,
+            gap_count = ReplayQuery.GetGaps(mapping, capturedRange: available)
+                .Count(g => g.StartUtcMs <= end && g.EndUtcMs >= start),
             total_lines = total, incomplete_lines = incomplete,
             raw_bytes = raw.Sum(), raw_bytes_by_bucket = raw,
             bucket_count = bucketCount, lines_by_bucket = density,
@@ -979,7 +985,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             data.Write(buffer, 0, n);
             var bytes = data.GetBuffer();
             int end = IndexOfHeaderEnd(bytes, (int)data.Length);
-            if (end >= 0) return Encoding.ASCII.GetString(bytes, 0, end + 4);
+            if (end >= 0)
+            {
+                if (end + 4 > MaxHeaderBytes)
+                    throw new InvalidOperationException("request header too large");
+                return Encoding.ASCII.GetString(bytes, 0, end + 4);
+            }
         }
     }
 
