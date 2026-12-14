@@ -29,6 +29,13 @@ public sealed class ReplaySegmentIndex
                 Key TEXT PRIMARY KEY,
                 Value INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ReplayLoss (
+                BucketUtcMs INTEGER PRIMARY KEY,
+                FirstUtcMs INTEGER NOT NULL,
+                LastUtcMs INTEGER NOT NULL,
+                Blocks INTEGER NOT NULL,
+                Bytes INTEGER NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS IX_ReplaySegments_Time
                 ON ReplaySegments(FirstUtcMs, LastUtcMs);
             """;
@@ -100,6 +107,56 @@ public sealed class ReplaySegmentIndex
         return cmd.ExecuteScalar() is long value ? value : 0;
     }
 
+    public sealed record Loss(long FirstUtcMs, long LastUtcMs, long Blocks, long Bytes);
+
+    public void RecordLoss(long first, long last, long blocks, long bytes)
+    {
+        if (blocks <= 0) return;
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO ReplayLoss(BucketUtcMs, FirstUtcMs, LastUtcMs, Blocks, Bytes)
+            VALUES($bucket, $first, $last, $blocks, $bytes)
+            ON CONFLICT(BucketUtcMs) DO UPDATE SET
+                FirstUtcMs=MIN(FirstUtcMs, excluded.FirstUtcMs),
+                LastUtcMs=MAX(LastUtcMs, excluded.LastUtcMs),
+                Blocks=Blocks+excluded.Blocks, Bytes=Bytes+excluded.Bytes;
+            INSERT INTO ReplayMetadata(Key, Value) VALUES('dropped_blocks', $blocks)
+                ON CONFLICT(Key) DO UPDATE SET Value=Value+excluded.Value;
+            INSERT INTO ReplayMetadata(Key, Value) VALUES('dropped_bytes', $bytes)
+                ON CONFLICT(Key) DO UPDATE SET Value=Value+excluded.Value;
+            INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('missing', 1);
+            INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1)
+                ON CONFLICT(Key) DO UPDATE SET Value=Value+1;
+            DELETE FROM ReplayLoss WHERE BucketUtcMs NOT IN
+                (SELECT BucketUtcMs FROM ReplayLoss ORDER BY BucketUtcMs DESC LIMIT 1024);
+            """;
+        cmd.Parameters.AddWithValue("$bucket", first / 60000 * 60000);
+        cmd.Parameters.AddWithValue("$first", first);
+        cmd.Parameters.AddWithValue("$last", last);
+        cmd.Parameters.AddWithValue("$blocks", blocks);
+        cmd.Parameters.AddWithValue("$bytes", bytes);
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    public long DroppedBlocks => ReadMetadata("dropped_blocks");
+    public long DroppedBytes => ReadMetadata("dropped_bytes");
+
+    public IReadOnlyList<Loss> GetLoss()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT FirstUtcMs, LastUtcMs, Blocks, Bytes FROM ReplayLoss ORDER BY BucketUtcMs;";
+        using var reader = cmd.ExecuteReader();
+        var result = new List<Loss>();
+        while (reader.Read())
+            result.Add(new Loss(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)));
+        return result;
+    }
+
     public void MarkMissing()
     {
         using var db = Open();
@@ -128,7 +185,7 @@ public sealed class ReplaySegmentIndex
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayMetadata WHERE Key <> 'revision'; INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1; COMMIT;";
+        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayLoss; DELETE FROM ReplayMetadata WHERE Key <> 'revision'; INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1; COMMIT;";
         cmd.ExecuteNonQuery();
     }
 }
