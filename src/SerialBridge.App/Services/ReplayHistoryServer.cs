@@ -146,7 +146,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             await HandleAsync(request, async (value, status) =>
             {
                 var body = JsonSerializer.SerializeToUtf8Bytes(value);
-                await SendAsync(client, status, Encoding.UTF8.GetString(body));
+                if (body.Length > MaxResponseBytes)
+                    await SendAsync(client, 413, "{\"error\":\"response_too_large\"}");
+                else
+                    await SendAsync(client, status, Encoding.UTF8.GetString(body));
             });
         }
         finally { _slots.Release(); }
@@ -160,6 +163,24 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     {
         // 鉴权与只读检查已在占用并发槽之前完成（HandleClientAsync）
         var path = c.Path;
+        if (path == "/api/v1/history/capabilities")
+        {
+            await json(new
+            {
+                software_version = AppServices.AppVersion,
+                api_version = "1.1",
+                endpoints = new[] { "mappings", "range", "read", "search", "capabilities" },
+                pagination = new[] { "offset" },
+                max_concurrent_requests = MaxConcurrentRequests,
+                max_page_records = 2000,
+                max_response_bytes = MaxResponseBytes,
+                query_timeout_ms = 30000,
+                regex_timeout_ms = 200,
+                read_only = true,
+                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes" }
+            }, 200);
+            return;
+        }
         if (path == "/api/v1/history/mappings")
         {
             await json(AppServices.Manager.Mappings.Select(m => new
@@ -187,6 +208,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 latest_utc_ms = r.Latest,
                 size_bytes = r.Bytes,
                 evicted = r.Evicted,
+                known_missing_data = r.HasMissingData,
                 evicted_note = r.Evicted ? "早期日志已按存储容量淘汰" : "",
                 capacity_bytes = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
                 recording = mapping.Capture?.State == CaptureState.Recording,
@@ -220,10 +242,13 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         request.CancelAfter(TimeSpan.FromSeconds(30));
         var lines = new List<object>();
-        long bytes = 0;
+        int bytes = 0;
+        int outputLimit = int.TryParse(q["max_bytes"], out var cap) ? Math.Clamp(cap, 4096, MaxResponseBytes) : MaxResponseBytes;
+        string? reason = null;
+        var available = ReplayQuery.GetRange(mapping);
         int matched = 0;
         bool more = false;
-        bool timedOut = false;
+
         try
         {
             foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token))
@@ -234,14 +259,23 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 bool hit = path.EndsWith("/search") ? match!(line.Text) : true;   // /read 不过滤
                 if (!hit) continue;
                 if (matched++ < skip) continue;
-                var size = Encoding.UTF8.GetByteCount(line.Text);
-                if (lines.Count >= limit || (lines.Count > 0 && bytes + size > MaxResponseBytes)) { more = true; break; }
-                lines.Add(new
+                var row = new
                 {
                     utc_ms = line.UtcMs,
+                    record_id = line.RecordId,
+                    complete = line.Complete,
                     text = line.Text,
                     text_with_timestamp = withTimestamp ? ReplayQuery.Format(line, true) : (string?)null,
-                });
+                };
+                var size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
+                if (lines.Count >= limit || bytes + size > outputLimit - 2048)
+                {
+                    more = true;
+                    reason = lines.Count >= limit ? "page_limit" :
+                        lines.Count == 0 ? "record_too_large" : "response_limit";
+                    break;
+                }
+                lines.Add(row);
                 bytes += size;
             }
         }
@@ -249,21 +283,33 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             // 30 秒查询超时：返回已收集的部分结果并标注截断
             more = true;
-            timedOut = true;
+            reason = "query_timeout";
         }
-        // 超时且一无所获时没有可续读的位置：返回与请求相同的 offset 只会让客户端原地重试
-        bool canContinue = more && !(timedOut && lines.Count == 0);
-        string note = !more ? ""
-            : !timedOut ? "结果被截断（达到分页/输出上限），可用 offset 续读"
-            : canContinue ? "查询超时，返回的是部分结果，可用 offset 续读；仍然超时请缩小时间范围"
-            : "查询超时且没有找到记录，无法续读；请缩小时间范围或简化关键词";
+        catch (RegexMatchTimeoutException)
+        {
+            more = true;
+            reason = "regex_timeout";
+        }
+        bool canContinue = more && lines.Count > 0 && reason != "regex_timeout";
         await json(new
         {
             records = lines,
+            returned_count = lines.Count,
             next_offset = canContinue ? (long?)skip + lines.Count : null,
             truncated = more,
-            truncated_note = note,
-            effective_start = start,
+            truncated_reason = reason,
+            truncated_note = reason ?? "",
+            status = more ? "partial" : "complete",
+            requested_start = start,
+            requested_end = end,
+            effective_start = available.Earliest.HasValue && available.Latest.HasValue &&
+                start <= available.Latest.Value && end >= available.Earliest.Value
+                ? (long?)Math.Max(start, available.Earliest.Value) : null,
+            effective_end = available.Earliest.HasValue && available.Latest.HasValue &&
+                start <= available.Latest.Value && end >= available.Earliest.Value
+                ? (long?)Math.Min(end, available.Latest.Value) : null,
+            known_missing_data = available.HasMissingData,
+            evicted = available.Evicted,
             end,
         }, 200);
     }
@@ -278,7 +324,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 var regex = new Regex(keyword,
                     caseSensitive ? RegexOptions.CultureInvariant : RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
                     TimeSpan.FromMilliseconds(200));
-                return text => { try { return regex.IsMatch(text); } catch (RegexMatchTimeoutException) { return false; } };
+                return text => regex.IsMatch(text);
             }
             catch (Exception ex) when (ex is ArgumentException or RegexParseException)
             {
@@ -331,6 +377,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            413 => "Content Too Large",
             429 => "Too Many Requests",
             _ => "Internal Server Error",
         };
