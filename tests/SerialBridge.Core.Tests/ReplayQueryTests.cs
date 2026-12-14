@@ -261,4 +261,25 @@ public sealed class ReplayQueryTests : IDisposable
         Assert.Equal($"[{local:yyyy-MM-dd HH:mm:ss.fff}] boot", formatted);
         Assert.Equal("boot", ReplayQuery.Format(new ReplayQuery.Line(utcMs, "boot"), timestamp: false));
     }
+
+    [Fact]
+    public async Task StorageIdentity_StableAcrossRuntimeStates_DifferentAcrossPaths()
+    {
+        // 存储身份令牌 = 解析后的存储目录路径：映射启停（Capture 实例更换）不变，
+        // 存储路径变化必然变化 —— 这正是游标跨启停可续读、路径变化即失效的依据。
+        var runtime = Runtime();
+        var id1 = ReplayQuery.StorageIdentity(runtime);
+        var id2 = ReplayQuery.StorageIdentity(runtime);
+        Assert.Equal(id1, id2);
+        Assert.False(string.IsNullOrWhiteSpace(id1));
+
+        await using var other = Runtime(d => d.Directory = Path.Combine(
+            Path.GetTempPath(), "sbreplay-q-other", Guid.NewGuid().ToString("N")));
+        var id3 = ReplayQuery.StorageIdentity(other);
+        Assert.NotEqual(id1, id3);
+
+        // 同一路径不同大小写/尾部分隔符归一化为同一身份
+        await using var same = Runtime(d => d.Directory = other.Config.DataLog.Directory + Path.DirectorySeparatorChar);
+        Assert.Equal(id3, ReplayQuery.StorageIdentity(same));
+    }
 }

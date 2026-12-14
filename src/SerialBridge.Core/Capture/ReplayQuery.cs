@@ -10,13 +10,16 @@ public static class ReplayQuery
 {
     static ReplayQuery() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     /// <summary>Earliest/Latest 为当前存活数据的边界；Evicted 表示已有早期日志
-    /// 因容量到达被淘汰（Earliest 之下曾有过数据）。</summary>
+    /// 因容量到达被淘汰（Earliest 之下曾有过数据）。CaptureGeneration 是存储
+    /// 身份令牌（规范化后的存储目录路径）：映射启停不改变它，因此不破坏快照
+    /// 一致性的启停不会使游标失效；存储路径变化则必然失效。数据级变化由
+    /// Revision/Earliest/HasMissingData/Evicted 把关。</summary>
     public sealed record Range(long? Earliest, long? Latest, long Bytes, bool Evicted)
     {
         public bool HasMissingData { get; init; }
         public long Revision { get; init; }
         public ReplaySegmentStore.Snapshot? Snapshot { get; init; }
-        public SerialCaptureService? CaptureGeneration { get; init; }
+        public string? CaptureGeneration { get; init; }
         public long DroppedBlocks { get; init; }
         public long DroppedBytes { get; init; }
     }
@@ -58,12 +61,22 @@ public static class ReplayQuery
         return store;
     }
 
+    /// <summary>存储身份令牌：解析后的存储目录绝对路径（大小写不敏感，
+    /// 去尾部分隔符）。与采集服务实例无关——启停映射令牌不变。</summary>
+    public static string StorageIdentity(MappingRuntime mapping)
+    {
+        var dir = Path.GetFullPath(mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return dir.ToUpperInvariant();
+    }
+
     public static Range GetRange(MappingRuntime mapping, bool readOnly = false)
     {
-        var generation = mapping.Capture;
+        var generation = mapping.Capture;   // 竞态守卫用：快照前后实例不得被替换
+        var identity = StorageIdentity(mapping);
         bool owned;
         var store = readOnly ? Open(mapping, out owned, readOnly: true) : OpenWithPrune(mapping, out owned);
-        if (store is null) return new(null, null, 0, false) { CaptureGeneration = generation };
+        if (store is null) return new(null, null, 0, false) { CaptureGeneration = identity };
         try
         {
             var snapshot = store.CaptureSnapshot(publishedOnly: readOnly);
@@ -74,7 +87,7 @@ public static class ReplayQuery
                 segments.Count == 0 ? null : segments.Max(s => s.LastUtcMs),
                 segments.Sum(s => s.SizeBytes), snapshot.Evicted)
             {
-                Snapshot = snapshot, CaptureGeneration = generation, HasMissingData = snapshot.Missing, Revision = snapshot.Revision,
+                Snapshot = snapshot, CaptureGeneration = identity, HasMissingData = snapshot.Missing, Revision = snapshot.Revision,
                 DroppedBlocks = snapshot.DroppedBlocks, DroppedBytes = snapshot.DroppedBytes
             };
         }

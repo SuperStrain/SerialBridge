@@ -193,9 +193,11 @@ python3 serial_history.py --mapping-port 9001 context --record-id '<返回的 re
 | --pagination | auto/cursor/offset；自动发现新版能力，旧版回退 Offset |
 | --cursor / --offset / --one-page | 手动续读或只取一页 |
 
-Cursor 为短期服务端会话，不是永久书签。闲置约 60 秒后过期；续读保留原映射、
-关键词及匹配选项，使用最新 next_cursor。遇到 409 不要盲目重试旧 Cursor，
-应重新确认 range 并使用新的查询，按记录 ID 核对重复数据。
+Cursor 为短期服务端会话，不是永久书签。闲置约 60 秒后过期，软件重启后不存活；
+续读保留原映射、关键词及匹配选项，使用最新 next_cursor。映射停止或重启本身不使
+Cursor 失效——只要存储路径与快照数据未变，续读结果与首签发的快照一致，不含停机
+期间新增的日志；清空、淘汰、缺失或存储路径变化才返回 409。遇到 409 不要盲目重试
+旧 Cursor，应重新确认 range 并使用新的查询，按记录 ID 核对重复数据。
 脚本会对 429 做有限退避重试。read/search 的分页元数据输出到 stderr。
 如果本地预算不足以容纳整页，local_omitted_records 会大于零；下一页 Cursor 不会补发
 本页未显示的记录。脚本将其保存到 stderr 指示的 overflow_file（JSONL），或已指定的 capture_file。先读取保存的记录，再使用 next_cursor；注意安全清理临时日志。
