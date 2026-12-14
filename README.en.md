@@ -79,7 +79,7 @@ https://github.com/user-attachments/assets/e6fa1c20-761f-4ae9-a3da-4ff2781e7a71
 Regular TCP clients and human-operated terminals work too. **SerialBridge is a transparent transport, not a built-in AI model or an autonomous device controller.**
 
 <div align="center">
-  <img src="docs/assets/serialbridge-agent-workflow-en.svg" alt="AI agents connect over LAN TCP to SerialBridge, which bridges the physical UART to an embedded device" width="100%" />
+  <img src="docs/assets/serialbridge-agent-workflow-en.svg" alt="AI agents use separate live TCP and read-only history HTTP channels; serial logs are captured asynchronously" width="100%" />
 </div>
 
 > **Transparent forwarding:** SerialBridge transfers raw bytes. It does not wrap connections in Telnet or another control protocol. Serial port settings are configured on the Windows host.
@@ -179,7 +179,9 @@ flowchart LR
         UI["Mappings / Remote connections / Settings"]
         TERM["Shared terminal<br/>WebView2 + xterm.js"]
         MACRO["Quick commands / Macros"]
-        MON["Local mapping monitor / Logs"]
+        MON["Local mapping monitor"]
+        REPLAY["ReplayWindow<br/>Local log replay"]
+        HTTP["ReplayHistoryServer<br/>Read-only HTTP · default 8765"]
     end
     subgraph CORE["SerialBridge.Core · .NET 8"]
         subgraph HOST["Local serial server"]
@@ -195,7 +197,12 @@ flowchart LR
             RESP["LanDiscoveryResponder"]
         end
         SESSION["ITerminalSession<br/>Local / remote terminal abstraction"]
-        STORE["ConfigStore · Capture · Logging"]
+        STORE["ConfigStore · Logging"]
+        subgraph HISTORY["Persistent log replay"]
+            CAP["SerialCaptureService"] --> SEG["ReplaySegmentStore"]
+            SEG --> IDX["ReplaySegmentIndex<br/>SQLite"]
+            QUERY["ReplayQuery"] --> SEG
+        end
     end
     UI --> MM
     UI --> RM
@@ -204,10 +211,14 @@ flowchart LR
     TERM <--> SESSION
     MACRO --> SESSION
     MON -.-> MR
+    MR --> CAP
+    REPLAY --> QUERY
+    HTTP --> QUERY
     SESSION <--> MR
     SESSION <--> RS
     SP <--> DEVICE["Local COM / Device"]
-    TS <--> CLIENT["LAN TCP client / AI Agent"]
+    TS <-->|Live TCP| CLIENT["TCP client / AI Agent<br/>serial_session.py"]
+    HTTP <-->|HTTP GET · Bearer| AGENT["AI Agent<br/>serial_history.py"]
     RS <--> SERVER["Remote raw TCP serial server"]
     SCAN -. "UDP 39001 query" .-> RESP
     RESP -. "Discovery is opt-in" .-> SCAN
@@ -217,14 +228,17 @@ flowchart LR
     classDef app fill:#e8f0ff,stroke:#477dd6,color:#123d81
     classDef core fill:#eff6ff,stroke:#6c97c9,color:#15375d
     classDef edge fill:#e7f7ee,stroke:#3a9e72,color:#185c3e
-    class UI,TERM,MACRO,MON app
+    class UI,TERM,MACRO,MON,REPLAY,HTTP app
     class MM,MR,SP,TS,RM,RS,SCAN,RESP,SESSION,STORE core
-    class DEVICE,CLIENT,SERVER edge
+    class DEVICE,CLIENT,SERVER,AGENT edge
+    classDef history fill:#e5f5ed,stroke:#56a487,color:#175d45
+    class CAP,SEG,IDX,QUERY history
 ```
 
 - **Language & UI:** C#, .NET 8, WPF, WPF-UI, CommunityToolkit.Mvvm
 - **Two roles in one app:** SerialBridge can expose local COM ports over TCP and initiate outgoing raw TCP serial sessions. `ITerminalSession` lets the terminal work with local and remote connections.
 - **Optional discovery:** `LanDiscoveryScanner` and `LanDiscoveryResponder` use UDP 39001 to exchange available mapping metadata with opted-in hosts; serial payloads still travel over raw TCP.
+- **Log replay:** `SerialCaptureService` captures asynchronously; `ReplaySegmentStore` and its SQLite index persist history. `ReplayQuery` serves both the local replay window and the read-only HTTP API.
 - **Serial & networking:** `System.IO.Ports`, `TcpListener` / Socket, `System.Threading.Channels`
 - **Terminal:** WebView2 + xterm.js
 - **Testing & packaging:** xUnit, simulated serial streams, GitHub Actions, Inno Setup
