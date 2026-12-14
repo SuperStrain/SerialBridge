@@ -64,7 +64,7 @@ public static class ReplayQuery
         if (store is null) return new(null, null, 0, false);
         try
         {
-            var snapshot = store.CaptureSnapshot();
+            var snapshot = store.CaptureSnapshot(publishedOnly: readOnly);
             var segments = snapshot.Segments;
             return new(segments.Count == 0 ? null : segments.Min(s => s.FirstUtcMs),
                 segments.Count == 0 ? null : segments.Max(s => s.LastUtcMs),
