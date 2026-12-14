@@ -289,6 +289,13 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 capacity_bytes = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
                 recording = mapping.Capture?.State == CaptureState.Recording,
                 dropped_blocks = mapping.Capture?.DroppedBlocks ?? 0,
+                persisted_dropped_blocks = r.DroppedBlocks,
+                persisted_dropped_bytes = r.DroppedBytes,
+                loss_intervals = ReplayQuery.GetLoss(mapping).Select(l => new
+                {
+                    first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs,
+                    blocks = l.Blocks, bytes = l.Bytes
+                }),
                 gap_count = gaps.Count,
                 gaps = gaps.Select(g => new { start_utc_ms = g.StartUtcMs, end_utc_ms = g.EndUtcMs }),
                 missing_note = gaps.Count > 0
@@ -432,6 +439,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 start <= available.Latest.Value && end >= available.Earliest.Value
                 ? (long?)Math.Min(end, available.Latest.Value) : null,
             known_missing_data = available.HasMissingData,
+            persisted_dropped_blocks = available.DroppedBlocks,
+            persisted_dropped_bytes = available.DroppedBytes,
             evicted = available.Evicted,
             end,
         }, 200);
@@ -608,6 +617,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             truncated = reason is not null, truncated_reason = reason, truncated_note = reason ?? "",
             requested_start = cursor.Start, requested_end = cursor.End,
             known_missing_data = snapshot.HasMissingData, evicted = snapshot.Evicted,
+            persisted_dropped_blocks = snapshot.DroppedBlocks, persisted_dropped_bytes = snapshot.DroppedBytes,
             effective_start = snapshot.Earliest is long first && snapshot.Latest is long last &&
                 first <= cursor.End && last >= cursor.Start ? (long?)Math.Max(first, cursor.Start) : null,
             effective_end = snapshot.Earliest is long first2 && snapshot.Latest is long last2 &&
@@ -759,6 +769,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 keyword = term, matching_lines = counts[i], first_utc_ms = first[i],
                 last_utc_ms = last[i], matches_by_bucket = hits[i]
             }),
+            persisted_dropped_blocks = available.DroppedBlocks,
+            persisted_dropped_bytes = available.DroppedBytes,
+            loss_intervals = ReplayQuery.GetLoss(mapping).Where(l => l.FirstUtcMs <= end && l.LastUtcMs >= start)
+                .Select(l => new { first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs, blocks = l.Blocks, bytes = l.Bytes }),
             counting_method = "complete_lines; literal keyword matches counted once per line; inclusive requested range"
         }, 200);
     }
