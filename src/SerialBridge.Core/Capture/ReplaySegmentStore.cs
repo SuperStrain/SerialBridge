@@ -391,10 +391,13 @@ public sealed class ReplaySegmentStore : IDisposable
     /// 不代表用户要丢弃历史，只有持续孤儿超过该期限才认定可清理。</summary>
     public static readonly TimeSpan OrphanGracePeriod = TimeSpan.FromDays(7);
     private const string OrphanMarkFile = "serialbridge-orphan.json";
+    /// <summary>用户显式保留标记：删除映射时选择“仅删除映射，保留历史日志”
+    /// 后写入。带此标记的目录永久保留，不参与孤儿清扫。</summary>
+    public const string RetainedMarkFile = "serialbridge-retained.json";
 
     /// <summary>孤儿清扫结果：Removed=已删除目录数，Marked=新标记孤儿数，
-    /// Restored=恢复引用而清除标记的目录数。</summary>
-    public readonly record struct OrphanSweepResult(int Removed, int Marked, int Restored);
+    /// Restored=恢复引用而清除标记的目录数，Retained=因显式保留而跳过的目录数。</summary>
+    public readonly record struct OrphanSweepResult(int Removed, int Marked, int Restored, int Retained);
 
     /// <summary>清理不属于任何现存映射的回溯目录（旧版本删除映射时所留、
     /// 或配置暂时未引用）。仅处理目录名为 32 位十六进制映射 ID 的子目录，
@@ -403,28 +406,37 @@ public sealed class ReplaySegmentStore : IDisposable
     /// 安全语义：未引用的目录不立即删除，而是写入孤儿标记（记录首次确认
     /// 时间，与目录修改时间无关）；孤儿持续超过 <see cref="OrphanGracePeriod"/>
     /// 才删除。映射恢复引用时清除标记（取消孤儿状态）。标记损坏时按当前
-    /// 时间重置——宁可多宽限，不可误删。用户删除映射时选择“删除历史”、
-    /// 清空历史与容量淘汰均不走此路径，行为不变。</summary>
+    /// 时间重置——宁可多宽限，不可误删。带 <see cref="RetainedMarkFile"/> 显式
+    /// 保留标记的目录（用户删除映射时明确选择保留历史）永久跳过清扫。
+    /// 用户删除映射时选择“删除历史”、清空历史与容量淘汰均不走此路径，
+    /// 行为不变。</summary>
     public static OrphanSweepResult SweepOrphanDirectories(string root, IReadOnlySet<Guid> liveIds,
         DateTimeOffset? utcNow = null, TimeSpan? gracePeriod = null)
     {
         if (!Directory.Exists(root)) return default;
         var now = utcNow ?? DateTimeOffset.UtcNow;
         var grace = gracePeriod ?? OrphanGracePeriod;
-        int removed = 0, marked = 0, restored = 0;
+        int removed = 0, marked = 0, restored = 0, retained = 0;
         foreach (var dir in Directory.EnumerateDirectories(root))
         {
             var name = Path.GetFileName(dir);
             if (!Guid.TryParseExact(name, "N", out var id)) continue;
             var markPath = Path.Combine(dir, OrphanMarkFile);
+            var retainedPath = Path.Combine(dir, RetainedMarkFile);
             if (liveIds.Contains(id))
             {
-                // 恢复引用：取消孤儿状态，宽限期从头计算不再累积
-                if (File.Exists(markPath))
-                {
-                    try { File.Delete(markPath); restored++; }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                }
+                // 恢复引用：取消孤儿状态，宽限期从头计算不再累积；
+                // 显式保留标记同样失效——之后再删除映射时会重新评估意图。
+                bool cleared = false;
+                if (File.Exists(markPath)) { try { File.Delete(markPath); cleared = true; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+                if (File.Exists(retainedPath)) { try { File.Delete(retainedPath); cleared = true; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+                if (cleared) restored++;
+                continue;
+            }
+            if (File.Exists(retainedPath))
+            {
+                // 用户显式保留：永久保留，不标记、不清理
+                retained++;
                 continue;
             }
             long sinceMs;
@@ -461,7 +473,7 @@ public sealed class ReplaySegmentStore : IDisposable
                 LogX.Warn($"孤儿回溯目录清理失败（已保留）：{Path.Combine(root, name)}：{ex.Message}");
             }
         }
-        return new OrphanSweepResult(removed, marked, restored);
+        return new OrphanSweepResult(removed, marked, restored, retained);
     }
 
     /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引，恢复到空库状态。

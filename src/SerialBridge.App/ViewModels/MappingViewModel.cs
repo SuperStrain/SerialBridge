@@ -6,6 +6,7 @@ using CommunityToolkit.Mvvm.Input;
 using SerialBridge.App.Services;
 using SerialBridge.App.Views;
 using SerialBridge.Core.Bridge;
+using SerialBridge.Core.Capture;
 using SerialBridge.Core.Logging;
 using SerialBridge.Core.Management;
 using SerialBridge.Core.Models;
@@ -209,9 +210,9 @@ public partial class MappingViewModel : ObservableObject
         try
         {
             await AppServices.Manager.RemoveMappingAsync(Runtime);
+            var dir = Config.DataLog.ReplayDirectory(Config.Id);
             if (result == MessageBoxResult.Yes)
             {
-                var dir = Config.DataLog.ReplayDirectory(Config.Id);
                 if (Directory.Exists(dir))
                 {
                     try
@@ -224,6 +225,24 @@ public partial class MappingViewModel : ObservableObject
                         LogX.Warn($"历史日志删除失败（已保留）：{ex.Message}");
                         MessageBox.Show($"历史日志删除失败，已保留：{ex.Message}", "删除映射",
                             MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
+            }
+            else if (result == MessageBoxResult.No)
+            {
+                // 用户明确选择保留：写入显式保留标记，使该目录永久豁免孤儿清扫
+                //（否则映射 GUID 移出配置后，7 天宽限期一过历史仍会被自动清理）。
+                if (Directory.Exists(dir))
+                {
+                    try
+                    {
+                        File.WriteAllText(Path.Combine(dir, ReplaySegmentStore.RetainedMarkFile),
+                            System.Text.Json.JsonSerializer.Serialize(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+                        LogX.Info($"映射「{Config.Name}」历史日志已显式保留：{dir}");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogX.Warn($"保留标记写入失败（不影响历史数据）：{ex.Message}");
                     }
                 }
             }

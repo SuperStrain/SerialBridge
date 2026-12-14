@@ -126,6 +126,8 @@ public static class AppServices
                     LogX.Info($"孤儿回溯目录新标记 {result.Marked} 个（7 天宽限期内保留）");
                 if (result.Restored > 0)
                     LogX.Info($"回溯目录恢复映射引用，取消孤儿标记 {result.Restored} 个");
+                if (result.Retained > 0)
+                    LogX.Info($"跳过显式保留的回溯目录 {result.Retained} 个（用户选择保留，永久保留）");
                 if (result.Removed > 0)
                     LogX.Info($"已清理孤儿回溯目录 {result.Removed} 个（宽限期已满）");
             }
