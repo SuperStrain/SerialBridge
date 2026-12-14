@@ -661,6 +661,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             if (!ReferenceEquals(cursor.AuthToken, authToken) || cursor.MappingId != mapping.Config.Id || cursor.Signature != signature ||
                 (q["start"] is not null && q["start"] != cursor.Start.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
                 (q["end"] is not null && q["end"] != cursor.End.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
+                !ReferenceEquals(available.CaptureGeneration, cursor.Available.CaptureGeneration) ||
                 available.Revision != cursor.Available.Revision ||
                 available.Earliest != cursor.Available.Earliest ||
                 available.HasMissingData != cursor.Available.HasMissingData ||
@@ -761,7 +762,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             await json(new { error = "unauthorized" }, 401);
             return;
         }
-        if (current.Revision != cursor.Available.Revision ||
+        if (!ReferenceEquals(current.CaptureGeneration, cursor.Available.CaptureGeneration) ||
+            current.Revision != cursor.Available.Revision ||
             current.HasMissingData != cursor.Available.HasMissingData ||
             current.Evicted != cursor.Available.Evicted)
         {
