@@ -420,7 +420,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
         try
         {
-            foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token))
+            foreach (var line in ReplayQuery.Read(mapping, start, end, request.Token, strict: true))
             {
                 // 正则逐行执行（每行最长 200 ms），取消只在记录之间被观察到；逐行检查让
                 // 30 秒上限对响应时间同样有效（Skill 脚本等待响应的上限是 35 秒）。
@@ -781,7 +781,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 var preceding = new Queue<ReplayQuery.Line>();
                 if (available.Earliest is long start && available.Latest is long end)
                 {
-                    foreach (var line in ReplayQuery.Read(mapping, start, end, ct))
+                    foreach (var line in ReplayQuery.Read(mapping, start, end, ct, strict: true))
                     {
                         ct.ThrowIfCancellationRequested();
                         if (!found)
@@ -810,6 +810,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { reason = "query_timeout"; }
+        catch (IOException) { reason = "data_read_error"; }
         int budget = Limit("max_records", 2000);
         int maxBytes = int.TryParse(q["max_bytes"], out var cap) ? Math.Clamp(cap, 4096, MaxResponseBytes) : MaxResponseBytes;
         var records = new List<object>();
