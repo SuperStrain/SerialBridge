@@ -168,10 +168,24 @@ public sealed class ReplaySegmentStore : IDisposable
         _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, size));
     }
 
+    public sealed record Snapshot(IReadOnlyList<ReplaySegmentIndex.Segment> Segments,
+        long Revision, bool Evicted, bool Missing, long DroppedBlocks, long DroppedBytes);
+
+    public Snapshot CaptureSnapshot()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Seal(flushToDisk: false);
+            return new Snapshot(_index.Find(long.MinValue, long.MaxValue), _index.Revision,
+                HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes);
+        }
+    }
+
     // Freeze the segment manifest under the capture lock. Strict API reads
     // open only one segment at a time and fail if the manifest is invalidated,
     // rather than pinning every file against disk reclamation between pages.
-    public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default, bool strict = false)
+    public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default, bool strict = false, Snapshot? snapshot = null)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
         IReadOnlyList<ReplaySegmentIndex.Segment> manifest;
@@ -179,9 +193,17 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal(flushToDisk: false);
-            manifest = _index.Find(startUtcMs, endUtcMs);
-            revision = _index.Revision;
+            if (snapshot is null)
+            {
+                Seal(flushToDisk: false);
+                manifest = _index.Find(startUtcMs, endUtcMs);
+                revision = _index.Revision;
+            }
+            else
+            {
+                manifest = snapshot.Segments.Where(x => x.FirstUtcMs <= endUtcMs && x.LastUtcMs >= startUtcMs).ToArray();
+                revision = snapshot.Revision;
+            }
         }
         foreach (var segment in manifest)
         {
