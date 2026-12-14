@@ -38,6 +38,23 @@ public partial class SettingsPage : UserControl
         }
     }
 
+    private void OnOpenReplayDir(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SerialBridge", "captures");
+            System.IO.Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法打开回溯数据目录：{ex.Message}", "设置",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private void OnOpenGitHub(object sender, RoutedEventArgs e)
     {
         try
@@ -98,6 +115,11 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
         }
     }
     public string LogDirText => LogService.LogDir;
+
+    /// <summary>日志回溯默认存储根：未单独指定目录的映射共用此处。</summary>
+    public string ReplayDirText => System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SerialBridge", "captures");
     public string AppVersion => AppServices.AppVersion;
 
     public UpdateViewModel? Update { get; set; }
