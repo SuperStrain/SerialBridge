@@ -47,6 +47,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     private sealed class HistoryCursor : IDisposable
     {
         public required Guid MappingId { get; init; }
+        public required byte[] AuthToken { get; init; }
         public required string Signature { get; init; }
         public required IEnumerator<SearchRow> Reader { get; init; }
         public required CancellationTokenSource Lifetime { get; init; }
@@ -81,7 +82,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     {
         lock (_cursorGate)
         {
-            if (_stop.IsCancellationRequested || _cursors.Count >= MaxCursors) return null;
+            if (_stop.IsCancellationRequested || _cursors.Count >= MaxCursors ||
+                !ReferenceEquals(cursor.AuthToken, Volatile.Read(ref _token))) return null;
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             cursor.Expires = DateTimeOffset.UtcNow + CursorLifetime;
             _cursors.Add(key, cursor);
@@ -114,8 +116,11 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(token))
             throw new ArgumentException("Invalid history service configuration");
-        Volatile.Write(ref _token, Encoding.UTF8.GetBytes(token));
-        ClearCursors();
+        lock (_cursorGate)
+        {
+            Volatile.Write(ref _token, Encoding.UTF8.GetBytes(token));
+            ClearCursors();
+        }
     }
 
     public void Start()
@@ -203,7 +208,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         // 并发槽满时请求头已读完，连接上没有未读数据，429 不会在关闭时丢失。
         if (client.Client.RemoteEndPoint is IPEndPoint peer && AppServices.Blacklist.IsBlocked(peer.Address))
         { await SendAsync(client, 403, "{\"error\":\"ip_blocked\"}"); return; }
-        if (!Authorized(request.AuthHeader)) { await SendAsync(client, 401, "{\"error\":\"unauthorized\"}"); return; }
+        var authToken = Volatile.Read(ref _token);
+        if (!Authorized(request.AuthHeader, authToken)) { await SendAsync(client, 401, "{\"error\":\"unauthorized\"}"); return; }
         if (request.Method != "GET") { await SendAsync(client, 405, "{\"error\":\"read_only\"}"); return; }
         if (!_slots.Wait(0)) { await SendThenCloseAsync(client, 429, "{\"error\":\"too_many_requests\"}"); return; }
         using var disconnected = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -220,7 +226,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                     await SendAsync(client, 413, "{\"error\":\"response_too_large\"}");
                 else
                     await SendAsync(client, status, Encoding.UTF8.GetString(body));
-            }, disconnected.Token);
+            }, disconnected.Token, authToken);
         }
         catch (OperationCanceledException) when (disconnected.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException or ObjectDisposedException)
@@ -258,11 +264,11 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         { disconnected.Cancel(); }
     }
 
-    private bool Authorized(string auth) =>
+    private static bool Authorized(string auth, byte[] token) =>
         auth.StartsWith("Bearer ", StringComparison.Ordinal) &&
-            CryptographicOperations.FixedTimeEquals(Volatile.Read(ref _token), Encoding.UTF8.GetBytes(auth[7..]));
+            CryptographicOperations.FixedTimeEquals(token, Encoding.UTF8.GetBytes(auth[7..]));
 
-    private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json, CancellationToken clientToken)
+    private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json, CancellationToken clientToken, byte[] authToken)
     {
         // 鉴权与只读检查已在占用并发槽之前完成（HandleClientAsync）
         var path = c.Path;
@@ -370,7 +376,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             (q["pagination"] == "cursor" || q["cursor"] is not null || q["order"] == "desc" ||
              (path.EndsWith("/search") && (q["before_lines"] is not null || q["after_lines"] is not null || q["max_matches"] is not null))))
         {
-            await WriteCursorPageAsync(mapping, path, q, available, json, clientToken);
+            await WriteCursorPageAsync(mapping, path, q, available, json, clientToken, authToken);
             return;
         }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
@@ -612,7 +618,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             if (existing is null)
             { await json(new { error = "cursor_expired_or_invalid" }, 409); return; }
             cursor = existing;
-            if (cursor.MappingId != mapping.Config.Id || cursor.Signature != signature ||
+            if (!ReferenceEquals(cursor.AuthToken, authToken) || cursor.MappingId != mapping.Config.Id || cursor.Signature != signature ||
                 (q["start"] is not null && q["start"] != cursor.Start.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
                 (q["end"] is not null && q["end"] != cursor.End.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
                 available.Revision != cursor.Available.Revision ||
@@ -632,7 +638,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             cursor = new HistoryCursor
             {
-                MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
+                MappingId = mapping.Config.Id, AuthToken = authToken, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
                 Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true, snapshot: available.Snapshot), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
             };
@@ -690,6 +696,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         catch (IOException) { reason = "data_read_error"; }
         catch
         {
+            clientRegistration.Dispose();
             cursor.Dispose();
             throw;
         }
@@ -707,6 +714,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             cursor.Dispose();
             throw;
+        }
+        if (!ReferenceEquals(authToken, Volatile.Read(ref _token)))
+        {
+            cursor.Dispose();
+            await json(new { error = "unauthorized" }, 401);
+            return;
         }
         if (current.Revision != cursor.Available.Revision ||
             current.HasMissingData != cursor.Available.HasMissingData ||
