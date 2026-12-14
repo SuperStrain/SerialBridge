@@ -169,7 +169,8 @@ public sealed class ReplaySegmentStore : IDisposable
     }
 
     public sealed record Snapshot(IReadOnlyList<ReplaySegmentIndex.Segment> Segments,
-        long Revision, bool Evicted, bool Missing, long DroppedBlocks, long DroppedBytes);
+        long Revision, bool Evicted, bool Missing, long DroppedBlocks, long DroppedBytes,
+        IReadOnlyList<ReplaySegmentIndex.Loss> LossIntervals);
 
     public Snapshot CaptureSnapshot()
     {
@@ -178,7 +179,7 @@ public sealed class ReplaySegmentStore : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             Seal(flushToDisk: false);
             return new Snapshot(_index.Find(long.MinValue, long.MaxValue), _index.Revision,
-                HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes);
+                HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes, _index.GetLoss());
         }
     }
 
