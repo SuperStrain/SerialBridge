@@ -49,7 +49,8 @@ public sealed class SerialCaptureService : IDisposable
     private readonly Channel<CaptureEntry> _queue;
     private readonly CancellationTokenSource _cts = new();
     private Task? _writerTask;
-    private ReplaySegmentStore? _replay;
+    private volatile ReplaySegmentStore? _replay;
+    private DateTime _nextReplayPublish;
     private DateTime _nextPrune;
     public ReplaySegmentStore? ReplayStore => _replay;
     private StreamWriter? _writer;
@@ -228,6 +229,11 @@ public sealed class SerialCaptureService : IDisposable
                         try
                         {
                             await WriteEntryAsync(e, ct);
+                            if (_replay is not null && DateTime.UtcNow >= _nextReplayPublish)
+                            {
+                                _replay.Flush();
+                                _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
+                            }
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                         {
@@ -250,6 +256,11 @@ public sealed class SerialCaptureService : IDisposable
                         // 周期性把 FileStream 缓冲推到操作系统：进程崩溃最多丢
                         // 一个刷新周期，而不是等待分段封存（最长可达 60 秒）。
                         _replay.FlushBuffer();
+                        if (DateTime.UtcNow >= _nextReplayPublish)
+                        {
+                            _replay.Flush();
+                            _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
+                        }
                         if (DateTime.UtcNow >= _nextPrune)
                         {
                             _replay.Prune(_opt.MaxStorageBytes);   // 仅按容量淘汰最旧分段
