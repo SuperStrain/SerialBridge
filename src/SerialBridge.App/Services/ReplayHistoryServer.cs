@@ -276,13 +276,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 pagination = new[] { "offset", "cursor" },
                 cursor_ttl_seconds = 60,
                 max_idle_cursors = MaxCursors,
+                max_reverse_spool_bytes = ReverseSpoolLimit,
                 max_concurrent_requests = MaxConcurrentRequests,
                 max_page_records = 2000,
                 max_response_bytes = MaxResponseBytes,
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
-                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches" }
+                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches", "descending" }
             }, 200);
             return;
         }
@@ -363,8 +364,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             await WriteNeighborhoodAsync(mapping, path, q, available, timeout.Token, json);
             return;
         }
+        if (q["order"] is not (null or "asc" or "desc"))
+        { await json(new { error = "invalid_order" }, 400); return; }
         if ((path.EndsWith("/read") || path.EndsWith("/search")) &&
-            (q["pagination"] == "cursor" || q["cursor"] is not null ||
+            (q["pagination"] == "cursor" || q["cursor"] is not null || q["order"] == "desc" ||
              (path.EndsWith("/search") && (q["before_lines"] is not null || q["after_lines"] is not null || q["max_matches"] is not null))))
         {
             await WriteCursorPageAsync(mapping, path, q, available, json, clientToken);
@@ -520,13 +523,57 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
     }
 
+    // Decode forward exactly once, preserving cross-block line boundaries.
+    // The temporary spool stores each selected row followed by its byte length,
+    // allowing backwards traversal without a memory-resident offset index.
+    private const long ReverseSpoolLimit = 64L * 1024 * 1024;
+    private sealed class ReverseSpoolLimitException : IOException { }
+
+    private static IEnumerable<SearchRow> ReverseRows(IEnumerable<SearchRow> source, CancellationToken ct)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "serialbridge-history-" + Guid.NewGuid().ToString("N"));
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
+            FileShare.None, 4096, FileOptions.DeleteOnClose);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        foreach (var row in source)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!row.Emit) continue;
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(row);
+            if (stream.Position + data.Length + sizeof(int) > ReverseSpoolLimit)
+                throw new ReverseSpoolLimitException();
+            writer.Write(data);
+            writer.Write(data.Length);
+        }
+        writer.Flush();
+        long position = stream.Length;
+        while (position > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            stream.Position = position - sizeof(int);
+            int length = reader.ReadInt32();
+            position -= sizeof(int) + length;
+            stream.Position = position;
+            yield return JsonSerializer.Deserialize<SearchRow>(reader.ReadBytes(length))
+                ?? throw new IOException("Invalid reverse spool row");
+        }
+    }
+
+    private static IEnumerable<SearchRow> OrderedRows(IEnumerable<ReplayQuery.Line> source,
+        Func<string, bool> match, int before, int after, bool descending, CancellationToken ct)
+    {
+        var selected = SelectContext(source, match, before, after);
+        return descending ? ReverseRows(selected, ct) : selected;
+    }
+
     private async Task WriteCursorPageAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
         string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json, CancellationToken clientToken)
     {
         if (q["offset"] is not (null or "0"))
         { await json(new { error = "cursor_offset_conflict" }, 400); return; }
 
-        string[] signatureKeys = ["keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines", "max_matches"];
+        string[] signatureKeys = ["keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines", "max_matches", "order"];
         string signature = JsonSerializer.Serialize(new
         {
             path, format = mapping.Config.DataLog.Format, encoding = mapping.Config.DataLog.TextEncoding,
@@ -557,6 +604,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         int after = int.TryParse(q["after_lines"], out var afterCount) ? Math.Clamp(afterCount, 0, 100) : 0;
         bool onlyCount = q["count_only"] is "1" or "true";
         if (onlyCount) before = after = 0;
+        bool descending = q["order"] == "desc";
         HistoryCursor cursor;
         if (q["cursor"] is string key)
         {
@@ -586,7 +634,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = SelectContext(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true), match, before, after).GetEnumerator()
+                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
             };
         }
 
@@ -601,6 +649,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         string? reason = null, next = null;
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         using var clientRegistration = clientToken.Register(cursor.Lifetime.Cancel);
+        // Initial reverse preparation can spend the entire deadline without
+        // yielding a row. Cancel the iterator rather than return a false EOF.
+        if (descending && q["cursor"] is null && !countOnly)
+            cursor.Lifetime.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
             while (true)
@@ -611,6 +663,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 {
                     if (!cursor.Reader.MoveNext()) break;
                     cursor.Pending = cursor.Reader.Current;
+                    if (descending) cursor.Lifetime.CancelAfter(Timeout.InfiniteTimeSpan);
                 }
                 var selected = cursor.Pending!;
                 var line = selected.Line;
@@ -632,7 +685,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }
         }
         catch (RegexMatchTimeoutException) { reason = "regex_timeout"; }
-        catch (OperationCanceledException) { reason = "query_cancelled"; }
+        catch (OperationCanceledException) { reason = clientToken.IsCancellationRequested ? "query_cancelled" : "query_timeout"; }
+        catch (ReverseSpoolLimitException) { reason = "reverse_spool_limit"; }
         catch (IOException) { reason = "data_read_error"; }
         catch
         {
@@ -645,7 +699,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             cursor.Dispose();
             clientToken.ThrowIfCancellationRequested();
         }
-        if (reason is "page_limit" or "response_limit" or "query_timeout" or "record_too_large" or "match_limit")
+        if (!cursor.Lifetime.IsCancellationRequested && reason is ("page_limit" or "response_limit" or "query_timeout" or "record_too_large" or "match_limit"))
         {
             next = SaveCursor(cursor);
             if (next is null) reason = "cursor_capacity";
@@ -658,6 +712,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             records = rows, returned_count = rows.Count, matched_count = matches,
             next_cursor = next, next_offset = (long?)null,
+            order = descending ? "desc" : "asc",
             status = reason is null && !loss ? "complete" : "partial",
             truncated = reason is not null, truncated_reason = reason, truncated_note = reason ?? "",
             requested_start = cursor.Start, requested_end = cursor.End,
