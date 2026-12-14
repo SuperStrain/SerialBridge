@@ -769,7 +769,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 { await json(new { error = "invalid_anchor" }, 400); return; }
                 if (anchor < -62135596800000L || anchor > 253402300800000L)
                 { await json(new { error = "invalid_anchor" }, 400); return; }
-                rows.AddRange(ReplayQuery.ReadLastLines(mapping, anchor, Limit("limit", 100), ct, strict: true));
+                rows.AddRange(ReplayQuery.ReadLastLines(mapping, anchor, Limit("limit", 100), ct, strict: true, capturedRange: available));
             }
             else
             {
@@ -778,10 +778,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 if (id is null && !long.TryParse(q["utc_ms"], out time))
                 { await json(new { error = "anchor_required" }, 400); return; }
                 int before = Limit("before_lines", 20), after = Limit("after_lines", 20);
+                // Without preceding context, the time index can skip earlier segments.
+                // ID-based lookup retains the full decoding path for cross-block lines.
                 var preceding = new Queue<ReplayQuery.Line>();
                 if (available.Earliest is long start && available.Latest is long end)
                 {
-                    foreach (var line in ReplayQuery.Read(mapping, start, end, ct, strict: true, snapshot: available.Snapshot))
+                    long scanStart = id is null && before == 0 && mapping.Config.DataLog.Format == SerialBridge.Core.Models.DataLogFormat.Hex
+                        ? Math.Max(start, time) : start;
+                    foreach (var line in ReplayQuery.Read(mapping, scanStart, end, ct, strict: true, snapshot: available.Snapshot))
                     {
                         ct.ThrowIfCancellationRequested();
                         if (!found)
@@ -829,6 +833,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             records, returned_count = records.Count, status = reason == null && !available.HasMissingData && !available.Evicted ? "complete" : "partial",
             truncated = reason != null, truncated_reason = reason,
             known_missing_data = available.HasMissingData, evicted = available.Evicted,
+            anchor_found = path.EndsWith("/context") ? (bool?)found : null,
             persisted_dropped_blocks = available.DroppedBlocks, persisted_dropped_bytes = available.DroppedBytes
         }, 200);
     }
