@@ -154,6 +154,12 @@ python3 serial_history.py --host 192.168.1.100 --mapping-port 9001 tail --limit 
 先 capabilities 发现功能，再 list/range 确认映射与数据覆盖范围；随后优先 stats 或
 search --count-only 缩小问题范围。根据命中时间或 record_id 使用 context、tail 或
 短时间窗 read/search 获取必要正文。不要默认读取整个历史库。
+分页优先使用 Cursor（连续快照、可续读、效率高）；offset 仅作为旧版服务端的兼容回退，
+不要用 offset 做大容量全量遍历（每页都从头重枚举，成本随页数平方增长）。
+分析陌生日志的推荐顺序：capabilities → range → stats（时间桶+关键词密度）→
+search count_only（量化）→ context（record_id 精确定位）→ 短窗 read/tail 取正文，
+以此降低请求次数、响应体积与 Token 消耗。查询结果要检查 status/truncated/next_cursor，
+partial 与截断必须按元数据续读，不得当作完整结论。
 
 ```bash
 python3 serial_history.py capabilities

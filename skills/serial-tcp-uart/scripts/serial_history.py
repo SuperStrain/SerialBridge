@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -12,6 +13,10 @@ import urllib.request
 
 # Default token matches SerialBridge factory settings.
 DEFAULT_TOKEN = "sb-history-token"
+# 429 backoff budget: the server allows 30s queries, so a client waiting for a
+# slot may need to outlast two of them. Bounded, jittered, never infinite.
+RETRY_BUDGET_SECONDS = 45.0
+MAX_RETRIES = 20
 
 
 def utc_ms(value):
@@ -117,7 +122,8 @@ def main():
         scheme = "https" if args.https else "http"
         url = f"{scheme}://{args.host}:{args.api_port}/api/v1/history/{action}?" + urllib.parse.urlencode(query)
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
-        for attempt in range(4):
+        spent = 0.0
+        for attempt in range(MAX_RETRIES):
             try:
                 with urllib.request.urlopen(req, timeout=45) as response:
                     return json.load(response)
@@ -125,14 +131,24 @@ def main():
                 detail = exc.read().decode("utf-8", "replace").strip()
                 if optional and exc.code == 404:
                     return None
-                if exc.code == 429 and attempt < 3:
+                if exc.code == 429 and attempt + 1 < MAX_RETRIES:
+                    # 指数退避 + 随机抖动（并发客户端不同步），总预算封顶：
+                    # 服务端单个查询最长 30 秒，预算需能熬过两个慢查询。
                     try:
-                        delay = float(exc.headers.get("Retry-After", "1"))
+                        base = float(exc.headers.get("Retry-After", "1"))
                     except ValueError:
-                        delay = 1
-                    time.sleep(max(0.1, min(10, delay)) * (2 ** attempt))
+                        base = 1
+                    base = max(0.1, min(10.0, base))
+                    delay = base * (2 ** min(attempt, 5)) * (1 + random.uniform(0, 0.25))
+                    if spent + delay > RETRY_BUDGET_SECONDS:
+                        break
+                    spent += delay
+                    time.sleep(delay)
                     continue
                 raise SystemExit(f"request failed ({exc.code}): {detail}") from None
+        raise SystemExit(
+            f"request failed (429): server busy for {RETRY_BUDGET_SECONDS:.0f}s "
+            f"(2 concurrent query slots, each up to 30s); retry later or reduce concurrency") from None
 
     for key in ("keywords", "exclude", "operator", "record_id", "utc_ms",
                 "before", "before_lines", "after_lines", "buckets", "max_bytes", "max_matches", "max_records", "order"):
@@ -145,6 +161,12 @@ def main():
         if args.action == "tail":
             params["limit"] = args.limit
         result = request("mappings" if args.action == "list" else args.action, params)
+        # tail/context 一次性返回全量记录：--capture 同样落盘为 JSONL，
+        # stdout 仍打印完整信封（保持既有输出形状）。
+        if args.capture and isinstance(result, dict) and result.get("records"):
+            with open(args.capture, "wb") as f:
+                for row in result["records"]:
+                    f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
         print(json.dumps(result, ensure_ascii=False))
         return 2 if isinstance(result, dict) and (result.get("truncated") or result.get("status") == "partial") else 0
     available = request("range", params)
@@ -195,7 +217,9 @@ def main():
             params.update(pagination="cursor", cursor=args.cursor, offset=0)
         elif args.pagination == "cursor":
             params["pagination"] = "cursor"
-        elif args.pagination == "auto" and args.offset == 0 and not needs_cursor:
+        elif args.pagination == "auto" and args.offset == 0 and not needs_cursor and not args.one_page:
+            # 一次性查询不签发服务端游标：空闲游标位只有 4 个，
+            # 连续多次 --one-page 查询若都占位，会把可续页查询挤成 cursor_capacity。
             capabilities = request("capabilities", {}, optional=True)
             if capabilities and "cursor" in capabilities.get("pagination", []):
                 params["pagination"] = "cursor"

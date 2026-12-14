@@ -7,7 +7,7 @@ Python 客户端令牌优先级：`--token` > `SERIALBRIDGE_HISTORY_TOKEN` > `sb
 明文 HTTP 不提供加密，应在可信网络或加密隧道内使用。全局 IP 黑名单同样适用。
 每连接处理一个请求后关闭。
 
-HTTP 查询仅访问已发布的日志分段。运行中的采集线程约每 5 秒主动发布一次分段（实际延迟取决于采集负载和磁盘 I/O）；HTTP 请求不主动封存、恢复、初始化索引或触发容量淘汰。停用映射使用 SQLite 只读连接；尚未恢复的 pending 文件不属于可查询范围，旧版索引缺少可选丢失元数据表时返回默认值，不能据此断定没有丢失。原有 GUI 和采集维护行为保留。
+HTTP 查询仅访问已发布的日志范围。运行中的采集线程约每 5 秒发布一次活跃分段的当前字节范围（实际延迟取决于采集负载和磁盘 I/O）：分段按 4 MB 或 60 秒上限封存为独立文件，发布不封存、不产生额外小文件；已发布范围内的记录与 record_id 不变。早期版本（约每 5 秒封存一次）留下的海量小分段仍可查询，只是遍历更慢。HTTP 请求不主动封存、恢复、初始化索引或触发容量淘汰。停用映射使用 SQLite 只读连接；尚未发布的字节不属于可查询范围，旧版索引缺少可选丢失元数据表时返回默认值，不能据此断定没有丢失。原有 GUI 和采集维护行为保留。
 
 ## 接口清单
 
@@ -120,4 +120,6 @@ curl -s -H "Authorization: Bearer ${SERIALBRIDGE_HISTORY_TOKEN:-sb-history-token
 
 推荐先 capabilities、range、stats，再定位并按需读取上下文。
 
-客户端支持 --order、--max-matches、--max-records、--overflow-file。若 stdout 预算不足，已取回而未显示的记录会保存到指定的新 JSONL 文件或自动创建的临时文件，stderr 元数据提供 overflow_file；使用 --capture 时则保存到 capture_file。应先处理本地保存的记录，再使用 next_cursor 续读。临时文件可能包含敏感设备输出，应自行安全清理。
+客户端 429 重试：指数退避 + 随机抖动（并发客户端不同步），累计等待预算约 45 秒、最多 20 次尝试，之后以明确错误退出；预算覆盖服务端单个查询最长 30 秒的占用。其他 HTTP 错误不自动重试。
+客户端支持 --order、--max-matches、--max-records、--overflow-file。若 stdout 预算不足，已取回而未显示的记录会保存到指定的新 JSONL 文件或自动创建的临时文件，stderr 元数据提供 overflow_file；使用 --capture 时则保存到 capture_file（tail/context 的一次性查询同样支持 --capture，stdout 仍打印完整信封）。应先处理本地保存的记录，再使用 next_cursor 续读。临时文件可能包含敏感设备输出，应自行安全清理。
+一次性查询（--one-page）不向服务端申请游标，不占用 4 个空闲游标位；连续多次快速查询不会把可续页查询挤成 cursor_capacity。
