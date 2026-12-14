@@ -46,6 +46,7 @@ def main():
     p.add_argument("--buckets", type=int)
     p.add_argument("--max-bytes", type=int)
     p.add_argument("--max-matches", type=int)
+    p.add_argument("--order", choices=["asc", "desc"])
     p.add_argument("--max-records", type=int)
     p.add_argument("--regex", action="store_true",
                    help="treat --keyword as a regular expression")
@@ -102,7 +103,7 @@ def main():
                 raise SystemExit(f"request failed ({exc.code}): {detail}") from None
 
     for key in ("keywords", "exclude", "operator", "record_id", "utc_ms",
-                "before", "before_lines", "after_lines", "buckets", "max_bytes", "max_matches", "max_records"):
+                "before", "before_lines", "after_lines", "buckets", "max_bytes", "max_matches", "max_records", "order"):
         value = getattr(args, key)
         if value is not None:
             params[key] = value
@@ -143,6 +144,13 @@ def main():
     if end is not None:
         params["end"] = end
     if args.action in ("read", "search"):
+        if args.order == "desc":
+            capabilities = request("capabilities", {}, optional=True)
+            if not capabilities or "descending" not in capabilities.get("features", []):
+                p.error("server does not advertise descending queries")
+            if args.offset or args.pagination == "offset":
+                p.error("descending queries require cursor pagination")
+            params["pagination"] = "cursor"
         if args.cursor:
             params.update(pagination="cursor", cursor=args.cursor, offset=0)
         elif args.pagination == "cursor":
@@ -223,6 +231,9 @@ def main():
                 incomplete = bool(page.get("truncated") or page.get("status") == "partial")
                 break
             if args.one_page or (not output and (truncated or remaining_lines == 0 or remaining < 4096)):
+                incomplete = True
+                break
+            if page.get("truncated_reason") == "record_too_large" and not page["records"]:
                 incomplete = True
                 break
             if cursor:
