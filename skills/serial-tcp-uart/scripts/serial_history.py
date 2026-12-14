@@ -10,7 +10,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Legacy token is accepted only when explicitly supplied by the caller.
+# Default token matches SerialBridge factory settings.
+DEFAULT_TOKEN = "sb-history-token"
 
 
 def utc_ms(value):
@@ -22,7 +23,7 @@ def utc_ms(value):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="127.0.0.1", help="same host IP as the serial TCP service; defaults to localhost")
     p.add_argument("--api-port", type=int, default=8765)
     p.add_argument("--https", action="store_true")
     p.add_argument("--mapping-port", type=int)
@@ -61,12 +62,10 @@ def main():
     p.add_argument("--cursor")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--one-page", action="store_true")
-    p.add_argument("--token", help="access token or $SERIALBRIDGE_HISTORY_TOKEN")
+    p.add_argument("--token", help="access token; overrides $SERIALBRIDGE_HISTORY_TOKEN (default: sb-history-token)")
     p.add_argument("--max-output-bytes", type=int, default=65536)
     args = p.parse_args()
-    token = args.token or os.environ.get("SERIALBRIDGE_HISTORY_TOKEN")
-    if not token:
-        p.error("provide --token or SERIALBRIDGE_HISTORY_TOKEN; obtain the token from SerialBridge settings")
+    token = args.token or os.environ.get("SERIALBRIDGE_HISTORY_TOKEN") or DEFAULT_TOKEN
     if not args.https and args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: plaintext HTTP over LAN; use --https via an encrypted tunnel on untrusted networks",
               file=sys.stderr)
