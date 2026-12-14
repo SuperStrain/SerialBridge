@@ -15,6 +15,7 @@ public static class ReplayQuery
     {
         public bool HasMissingData { get; init; }
         public long Revision { get; init; }
+        public ReplaySegmentStore.Snapshot? Snapshot { get; init; }
         public long DroppedBlocks { get; init; }
         public long DroppedBytes { get; init; }
     }
@@ -59,10 +60,15 @@ public static class ReplayQuery
         if (store is null) return new(null, null, 0, false);
         try
         {
-            var segments = store.GetSegments(long.MinValue, long.MaxValue);
-            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted) { HasMissingData = store.HasMissingData, Revision = store.Revision, DroppedBlocks = store.DroppedBlocks, DroppedBytes = store.DroppedBytes };
-            return new(segments.Min(s => s.FirstUtcMs), segments.Max(s => s.LastUtcMs),
-                segments.Sum(s => s.SizeBytes), store.HasEvicted) { HasMissingData = store.HasMissingData, Revision = store.Revision, DroppedBlocks = store.DroppedBlocks, DroppedBytes = store.DroppedBytes };
+            var snapshot = store.CaptureSnapshot();
+            var segments = snapshot.Segments;
+            return new(segments.Count == 0 ? null : segments.Min(s => s.FirstUtcMs),
+                segments.Count == 0 ? null : segments.Max(s => s.LastUtcMs),
+                segments.Sum(s => s.SizeBytes), snapshot.Evicted)
+            {
+                Snapshot = snapshot, HasMissingData = snapshot.Missing, Revision = snapshot.Revision,
+                DroppedBlocks = snapshot.DroppedBlocks, DroppedBytes = snapshot.DroppedBytes
+            };
         }
         finally { if (owned) store.Dispose(); }
     }
@@ -76,7 +82,7 @@ public static class ReplayQuery
     }
 
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
-        CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false)
+        CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null)
     {
         if (end < start) yield break;
         var store = Open(mapping, out var owned);
@@ -87,7 +93,7 @@ public static class ReplayQuery
         {
             try
             {
-                foreach (var item in ReadByteAnchored(store, start, end, config.Format, encoding, ct, onRawRecord))
+                foreach (var item in ReadByteAnchored(store, start, end, config.Format, encoding, ct, onRawRecord, snapshot))
                     yield return item;
             }
             finally { if (owned) store.Dispose(); }
@@ -147,7 +153,7 @@ public static class ReplayQuery
     }
 
     private static IEnumerable<Line> ReadByteAnchored(ReplaySegmentStore store, long start, long end,
-        DataLogFormat format, Encoding encoding, CancellationToken ct, Action<long, int>? onRawRecord)
+        DataLogFormat format, Encoding encoding, CancellationToken ct, Action<long, int>? onRawRecord, ReplaySegmentStore.Snapshot? snapshot)
     {
         const int MaxLineBytes = 16384;
         using var line = new MemoryStream(MaxLineBytes + 4);
@@ -156,7 +162,7 @@ public static class ReplayQuery
         bool knownStart = false;
         bool splitLine = false;
         {
-            foreach (var record in store.Read(start, end, ct, strict: true))
+            foreach (var record in store.Read(start, end, ct, strict: true, snapshot: snapshot))
             {
                 onRawRecord?.Invoke(record.UtcMs, record.Data.Length);
                 if (format == DataLogFormat.Hex)
