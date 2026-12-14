@@ -18,7 +18,11 @@ public sealed class ReplaySegmentStore : IDisposable
     private long _first, _last;
     private bool _disposed;
 
-    public sealed record Record(long UtcMs, byte Direction, byte[] Data);
+    public sealed record Record(long UtcMs, byte Direction, byte[] Data)
+    {
+        public Guid SegmentId { get; init; }
+        public long FileOffset { get; init; }
+    }
 
     public ReplaySegmentStore(string directory, long segmentBytes = 4 * 1024 * 1024, bool recover = true)
     {
@@ -89,12 +93,13 @@ public sealed class ReplaySegmentStore : IDisposable
         record = null;
         var stream = reader.BaseStream;
         if (stream.Length - stream.Position < HeaderSize) return false;
+        var offset = stream.Position;
         var time = reader.ReadInt64();
         var direction = reader.ReadByte();
         var length = reader.ReadInt32();
         if (length < 0 || length > MaxRecordBytes || stream.Length - stream.Position < length)
             return false;
-        record = new Record(time, direction, reader.ReadBytes(length));
+        record = new Record(time, direction, reader.ReadBytes(length)) { FileOffset = offset };
         return true;
     }
 
@@ -190,11 +195,12 @@ public sealed class ReplaySegmentStore : IDisposable
             foreach (var handle in handles)
             {
                 using var reader = new BinaryReader(handle);
+                var segmentId = Guid.ParseExact(Path.GetFileNameWithoutExtension(handle.Name), "N");
                 while (TryRead(reader, out var record))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (record!.UtcMs >= startUtcMs && record.UtcMs <= endUtcMs)
-                        yield return record;
+                        yield return record with { SegmentId = segmentId };
                 }
             }
         }
