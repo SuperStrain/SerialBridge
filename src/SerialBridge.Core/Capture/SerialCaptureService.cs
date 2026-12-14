@@ -62,6 +62,9 @@ public sealed class SerialCaptureService : IDisposable
     private volatile CaptureState _state = CaptureState.Recording;
     private long _droppedBlocks;
     private long _droppedBytes;
+    private readonly object _lossGate = new();
+    private long _pendingLostBlocks, _pendingLostBytes, _lossFirst, _lossLast;
+    private DateTime _nextLossFlush;
     private readonly Decoder _gbkDecoder = Encoding.GetEncoding("GBK").GetDecoder();
     private bool _stopping;
 
@@ -103,22 +106,63 @@ public sealed class SerialCaptureService : IDisposable
     /// </summary>
     public void Enqueue(DataDirection direction, byte[] data)
     {
+        // Text capture intentionally excludes IN even when recording is paused.
+        if (_opt.Format == DataLogFormat.Text && direction != DataDirection.SerialToNet) return;
         if (_stopping || State != CaptureState.Recording)
         {
             CountDropped(data.Length);
             return;
         }
-        // Text capture is device output only; do not waste queue capacity on IN.
-        if (_opt.Format == DataLogFormat.Text && direction != DataDirection.SerialToNet) return;
         var copy = (byte[])data.Clone();
         if (!_queue.Writer.TryWrite(new CaptureEntry(_opt.Clock(), direction, copy)))
             CountDropped(copy.Length);
     }
 
-    private void CountDropped(int length)
+    private void CountDropped(int length, DateTime? time = null)
     {
         Interlocked.Increment(ref _droppedBlocks);
         Interlocked.Add(ref _droppedBytes, length);
+        if (!_opt.Replay) return;
+        var stamp = new DateTimeOffset((time ?? _opt.Clock()).ToUniversalTime()).ToUnixTimeMilliseconds();
+        lock (_lossGate)
+        {
+            _lossFirst = _pendingLostBlocks == 0 ? stamp : Math.Min(_lossFirst, stamp);
+            _lossLast = _pendingLostBlocks == 0 ? stamp : Math.Max(_lossLast, stamp);
+            _pendingLostBlocks++;
+            _pendingLostBytes += length;
+        }
+    }
+
+    // Only the writer thread touches SQLite. Never hold the producer lock during IO.
+    private void FlushLoss()
+    {
+        if (!_opt.Replay) return;
+        long first, last, blocks, bytes;
+        lock (_lossGate)
+        {
+            blocks = _pendingLostBlocks;
+            if (blocks == 0) return;
+            bytes = _pendingLostBytes;
+            first = _lossFirst;
+            last = _lossLast;
+            _pendingLostBlocks = _pendingLostBytes = 0;
+        }
+        try
+        {
+            _replay ??= new ReplaySegmentStore(_opt.Directory);
+            _replay.RecordLoss(first, last, blocks, bytes);
+        }
+        catch
+        {
+            lock (_lossGate)
+            {
+                _lossFirst = _pendingLostBlocks == 0 ? first : Math.Min(first, _lossFirst);
+                _lossLast = _pendingLostBlocks == 0 ? last : Math.Max(last, _lossLast);
+                _pendingLostBlocks += blocks;
+                _pendingLostBytes += bytes;
+            }
+            throw;
+        }
     }
 
     public void Dispose()
@@ -178,7 +222,7 @@ public sealed class SerialCaptureService : IDisposable
                     {
                         if (State != CaptureState.Recording)
                         {
-                            CountDropped(e.Data.Length);
+                            CountDropped(e.Data.Length, e.Time);
                             continue;
                         }
                         try
@@ -187,7 +231,7 @@ public sealed class SerialCaptureService : IDisposable
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                         {
-                            CountDropped(e.Data.Length);
+                            CountDropped(e.Data.Length, e.Time);
                             HandleWriteFault(ex);
                             break;
                         }
@@ -195,6 +239,11 @@ public sealed class SerialCaptureService : IDisposable
                 }
                 try
                 {
+                    if (_opt.Replay && DateTime.UtcNow >= _nextLossFlush)
+                    {
+                        _nextLossFlush = DateTime.UtcNow.AddSeconds(5);
+                        FlushLoss();
+                    }
                     if (_writer is not null) await _writer.FlushAsync(CancellationToken.None);
                     if (_replay is not null)
                     {
@@ -222,6 +271,9 @@ public sealed class SerialCaptureService : IDisposable
         }
         finally
         {
+            while (_queue.Reader.TryRead(out var abandoned))
+                CountDropped(abandoned.Data.Length, abandoned.Time);
+            try { FlushLoss(); } catch (Exception ex) { LogX.Warn("回溯日志丢失计数保存失败：" + ex.Message); }
             CloseWriter();
             try { _replay?.Dispose(); } catch (Exception ex) { LogX.Warn("回溯日志关闭失败：" + ex.Message); }
         }
@@ -247,7 +299,7 @@ public sealed class SerialCaptureService : IDisposable
                 if (!DiskHasSpace())
                 {
                     SetState(CaptureState.DiskShortage, "磁盘空间不足，已清理旧数据仍不足，记录暂停");
-                    CountDropped(e.Data.Length);
+                    CountDropped(e.Data.Length, e.Time);
                     return;
                 }
             }
@@ -257,7 +309,7 @@ public sealed class SerialCaptureService : IDisposable
         }
         EnsureWriter(e.Time);
 
-        if (_writer is null) { CountDropped(e.Data.Length); return; }
+        if (_writer is null) { CountDropped(e.Data.Length, e.Time); return; }
 
         if (_opt.Format == DataLogFormat.Text)
         {
