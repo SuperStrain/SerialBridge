@@ -12,11 +12,11 @@ using SerialBridge.Core.Logging;
 namespace SerialBridge.App.Services;
 
 /// <summary>
-/// 只读历史日志服务：默认监听所有网卡（局域网访问）；关闭局域网访问后仅监听回环地址，
+/// 只读历史日志服务：默认仅监听回环地址；主动开启局域网访问后监听所有网卡，
 /// 任何访问都必须携带 Bearer 令牌。历史查询不占用实时串口客户端名额，
 /// 也不接受任何设备控制语义（GET only、无路径参数）。
 /// 基于 TcpListener 自实现极简 HTTP：HttpListener 的非回环前缀需要 netsh URL ACL
-/// 授权，TcpListener 则无需管理员即可默认提供局域网访问。
+/// 授权，TcpListener 则无需管理员即可提供局域网访问。
 /// 并发查询槽在读完请求头并通过鉴权之后才占用：未认证、畸形、空闲的连接都不占槽，
 /// 槽满时请求已读完，429 不会因带着未读数据关闭（触发 RST）而丢失。
 /// </summary>
@@ -136,6 +136,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
         // 鉴权与只读检查在占用并发槽之前完成：未认证、畸形、空闲的连接都不占槽；
         // 并发槽满时请求头已读完，连接上没有未读数据，429 不会在关闭时丢失。
+        if (client.Client.RemoteEndPoint is IPEndPoint peer && AppServices.Blacklist.IsBlocked(peer.Address))
+        { await SendAsync(client, 403, "{\"error\":\"ip_blocked\"}"); return; }
         if (!Authorized(request.AuthHeader)) { await SendAsync(client, 401, "{\"error\":\"unauthorized\"}"); return; }
         if (request.Method != "GET") { await SendAsync(client, 405, "{\"error\":\"read_only\"}"); return; }
         if (!_slots.Wait(0)) { await SendThenCloseAsync(client, 429, "{\"error\":\"too_many_requests\"}"); return; }
@@ -326,6 +328,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             200 => "OK",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             429 => "Too Many Requests",
@@ -335,11 +338,13 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             $"HTTP/1.1 {status} {reason}\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
             $"Content-Length: {body.Length}\r\n" +
+            (status == 429 ? "Retry-After: 1\r\n" : "") +
             "Connection: close\r\n\r\n");
         var stream = client.GetStream();
-        await stream.WriteAsync(head, CancellationToken.None);
-        await stream.WriteAsync(body, CancellationToken.None);
-        await stream.FlushAsync(CancellationToken.None);
+        using var sendTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stream.WriteAsync(head, sendTimeout.Token);
+        await stream.WriteAsync(body, sendTimeout.Token);
+        await stream.FlushAsync(sendTimeout.Token);
     }
 
     /// <summary>写出响应后等对端关闭再释放连接。带着未读数据直接 Close 时 TCP 栈会发送
