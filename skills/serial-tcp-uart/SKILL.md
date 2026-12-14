@@ -166,6 +166,10 @@ python3 serial_history.py --mapping-port 9001 context --record-id '<返回的 re
 | --limit / --max-bytes | 单次请求记录数及服务端响应容量 |
 | --format | read/search 支持 text、json、jsonl；其他动作返回 JSON |
 | --max-output-lines / --max-output-bytes | 本地 stdout 预算 |
+| --order | asc 或 desc，倒序需要 Cursor |
+| --max-matches | 每页匹配数限制 |
+| --max-records | tail/context 返回记录上限 |
+| --overflow-file | 保存 stdout 超限记录的 JSONL 新文件 |
 | --capture | read/search 保存已取得的正文；续读时追加 |
 | --pagination | auto/cursor/offset；自动发现新版能力，旧版回退 Offset |
 | --cursor / --offset / --one-page | 手动续读或只取一页 |
@@ -175,14 +179,14 @@ Cursor 为短期服务端会话，不是永久书签。闲置约 60 秒后过期
 应重新确认 range 并使用新的查询，按记录 ID 核对重复数据。
 脚本会对 429 做有限退避重试。read/search 的分页元数据输出到 stderr。
 如果本地预算不足以容纳整页，local_omitted_records 会大于零；下一页 Cursor 不会补发
-本页被本地预算丢弃的记录。需要无损保存时先使用 --capture，再读取本地文件。
+本页未显示的记录。脚本将其保存到 stderr 指示的 overflow_file（JSONL），或已指定的 capture_file。先读取保存的记录，再使用 next_cursor；注意安全清理临时日志。
 
 ### 结果解释与安全约束
 
 - 检查 status、truncated、truncated_reason、next_cursor/next_offset 及进程退出码；
   退出码 2 代表查询或本地输出不完整，不能据此认定没有匹配。旧版可能缺少 status。
 - requested_start/end 是请求范围；effective_start/end 是可用范围交集，不保证每个时刻都有数据。
-- known_missing_data、evicted、dropped_blocks 表示已知缺失风险；gaps 是无记录区间，
+- known_missing_data、evicted、persisted_dropped_blocks、persisted_dropped_bytes、loss_intervals、dropped_blocks 表示已知缺失风险；gaps 是无记录区间，
   不等于日志丢失。尚不能确定历史数据完全无缺失。
 - complete=false 的记录可能是未结束或被长度限制截断的日志片段；时间窗起始边界
   也可能位于日志行中间，不能仅靠 complete=true 断言整行原始内容完整。
