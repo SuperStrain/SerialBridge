@@ -172,12 +172,12 @@ public sealed class ReplaySegmentStore : IDisposable
         long Revision, bool Evicted, bool Missing, long DroppedBlocks, long DroppedBytes,
         IReadOnlyList<ReplaySegmentIndex.Loss> LossIntervals);
 
-    public Snapshot CaptureSnapshot()
+    public Snapshot CaptureSnapshot(bool publishedOnly = false)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal(flushToDisk: false);
+            if (!publishedOnly) Seal(flushToDisk: false);
             return new Snapshot(_index.Find(long.MinValue, long.MaxValue), _index.Revision,
                 HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes, _index.GetLoss());
         }
@@ -196,7 +196,7 @@ public sealed class ReplaySegmentStore : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (snapshot is null)
             {
-                Seal(flushToDisk: false);
+                if (!strict) Seal(flushToDisk: false);
                 manifest = _index.Find(startUtcMs, endUtcMs);
                 revision = _index.Revision;
             }
