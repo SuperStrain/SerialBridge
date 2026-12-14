@@ -302,15 +302,13 @@ public static class ReplayQuery
 
     /// <summary>统计有效历史范围内的缺失区间：相邻分段覆盖之间超过阈值的空隙。
     /// 缺失可能来自串口无输出、断开、停机或记录故障，调用方按上下文说明。</summary>
-    public static IReadOnlyList<Gap> GetGaps(MappingRuntime mapping, long gapThresholdMs = 60_000)
+    public static IReadOnlyList<Gap> GetGaps(MappingRuntime mapping, long gapThresholdMs = 60_000, Range? capturedRange = null)
     {
-        var range = GetRange(mapping);
+        var range = capturedRange ?? GetRange(mapping);
         if (range.Earliest is null || range.Latest is null) return [];
-        var store = Open(mapping, out var owned);
-        if (store is null) return [];
-        try
+        var segments = range.Snapshot?.Segments;
+        if (segments is null) return [];
         {
-            var segments = store.GetSegments(range.Earliest.Value, range.Latest.Value);
             var gaps = new List<Gap>();
             long covered = range.Earliest.Value;
             foreach (var segment in segments)
@@ -323,7 +321,6 @@ public static class ReplayQuery
                 gaps.Add(new Gap(covered, range.Latest.Value));
             return gaps;
         }
-        finally { if (owned) store.Dispose(); }
     }
 
     public static string Format(Line line, bool timestamp) => timestamp
