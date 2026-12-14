@@ -1,7 +1,9 @@
 # SerialBridge History API 参考（1.1）
 
 基础地址：`http://<host>:8765/api/v1/history/`。所有接口只允许 GET，需 Authorization: Bearer <当前令牌>。
-默认仅本机 IPv4 回环，局域网访问需主动开启；旧配置保留。首次启动生成随机令牌，旧公开默认令牌自动迁移。
+默认监听所有 IPv4 网卡（局域网访问开启），端口 8765，默认访问令牌为 `sb-history-token`。主机 IP 与实时串口 TCP 服务的 IP 一致，历史 HTTP 端口与串口映射端口独立。关闭局域网访问后仅监听 IPv4 回环；修改监听范围或端口后需重启软件。重新生成令牌后立即生效，旧令牌失效。已有自定义配置保留。
+默认令牌为公开值，不提供针对同一局域网其他用户的有效保密保护；仅在可信局域网使用，不应直接暴露至公网。
+Python 客户端令牌优先级：`--token` > `SERIALBRIDGE_HISTORY_TOKEN` > `sb-history-token`。
 明文 HTTP 不提供加密，应在可信网络或加密隧道内使用。全局 IP 黑名单同样适用。
 每连接处理一个请求后关闭。
 
@@ -112,7 +114,7 @@ regex_timeout、query_cancelled、data_read_error、cursor_capacity、match_limi
 ## 示例
 
 ```bash
-curl -s -H "Authorization: Bearer $SERIALBRIDGE_HISTORY_TOKEN" \
+curl -s -H "Authorization: Bearer ${SERIALBRIDGE_HISTORY_TOKEN:-sb-history-token}" \
   "http://127.0.0.1:8765/api/v1/history/search?mapping_port=9001&last=10m&keyword=error&before_lines=5&after_lines=5&pagination=cursor"
 ```
 
