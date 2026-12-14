@@ -25,6 +25,10 @@ public sealed class ReplaySegmentIndex
                 LastUtcMs INTEGER NOT NULL,
                 SizeBytes INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ReplayMetadata (
+                Key TEXT PRIMARY KEY,
+                Value INTEGER NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS IX_ReplaySegments_Time
                 ON ReplaySegments(FirstUtcMs, LastUtcMs);
             """;
@@ -79,13 +83,39 @@ public sealed class ReplaySegmentIndex
         return result;
     }
 
-    public void Remove(Guid id)
+    public bool HasEvicted => ReadFlag("evicted");
+
+    public bool HasMissingData => ReadFlag("missing");
+
+    private bool ReadFlag(string key)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "DELETE FROM ReplaySegments WHERE Id=$id;";
+        cmd.CommandText = "SELECT Value FROM ReplayMetadata WHERE Key=$key;";
+        cmd.Parameters.AddWithValue("$key", key);
+        return cmd.ExecuteScalar() is long value && value != 0;
+    }
+
+    public void MarkMissing()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('missing', 1);";
+        cmd.ExecuteNonQuery();
+    }
+
+    public void Remove(Guid id, bool evicted = false)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        using var tx = db.BeginTransaction();
+        cmd.Transaction = tx;
+        cmd.CommandText = evicted
+            ? "DELETE FROM ReplaySegments WHERE Id=$id; INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('evicted', 1);"
+            : "DELETE FROM ReplaySegments WHERE Id=$id;";
         cmd.Parameters.AddWithValue("$id", id.ToString("N"));
         cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     /// <summary>清空全部索引行（配合分片文件删除，用于一键清空回溯日志）。</summary>
@@ -93,7 +123,7 @@ public sealed class ReplaySegmentIndex
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "DELETE FROM ReplaySegments;";
+        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayMetadata; COMMIT;";
         cmd.ExecuteNonQuery();
     }
 }
