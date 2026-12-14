@@ -36,6 +36,67 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     private int _connections;
     private readonly bool _remote;
     private readonly int _port;
+    private readonly object _cursorGate = new();
+    private readonly Dictionary<string, HistoryCursor> _cursors = new();
+    private const int MaxCursors = 4;
+    private static readonly TimeSpan CursorLifetime = TimeSpan.FromSeconds(60);
+    private Timer? _cursorTimer;
+
+    private sealed class HistoryCursor : IDisposable
+    {
+        public required Guid MappingId { get; init; }
+        public required string Signature { get; init; }
+        public required IEnumerator<ReplayQuery.Line> Reader { get; init; }
+        public required CancellationTokenSource Lifetime { get; init; }
+        public required long Start { get; init; }
+        public required long End { get; init; }
+        public required ReplayQuery.Range Available { get; init; }
+        public ReplayQuery.Line? Pending { get; set; }
+        public DateTimeOffset Expires { get; set; }
+        public void Dispose()
+        {
+            Lifetime.Cancel();
+            try { Reader.Dispose(); }
+            finally { Lifetime.Dispose(); }
+        }
+    }
+
+    private void ExpireCursors()
+    {
+        lock (_cursorGate)
+        {
+            foreach (var key in _cursors.Where(p => p.Value.Expires <= DateTimeOffset.UtcNow)
+                .Select(p => p.Key).ToArray())
+            {
+                var cursor = _cursors[key];
+                _cursors.Remove(key);
+                cursor.Dispose();
+            }
+        }
+    }
+
+    private string? SaveCursor(HistoryCursor cursor)
+    {
+        lock (_cursorGate)
+        {
+            if (_stop.IsCancellationRequested || _cursors.Count >= MaxCursors) return null;
+            string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            cursor.Expires = DateTimeOffset.UtcNow + CursorLifetime;
+            _cursors.Add(key, cursor);
+            return key;
+        }
+    }
+
+    private HistoryCursor? TakeCursor(string key)
+    {
+        lock (_cursorGate)
+        {
+            if (!_cursors.Remove(key, out var cursor)) return null;
+            if (cursor.Expires > DateTimeOffset.UtcNow) return cursor;
+            cursor.Dispose();
+            return null;
+        }
+    }
 
     public ReplayHistoryServer(int port, string token, bool remoteAccess = false)
     {
@@ -52,6 +113,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(token))
             throw new ArgumentException("Invalid history service configuration");
         Volatile.Write(ref _token, Encoding.UTF8.GetBytes(token));
+        ClearCursors();
     }
 
     public void Start()
@@ -61,6 +123,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (_remote)
             LogX.Info("历史日志 API 已开启局域网访问（必须携带令牌认证）；原始 TCP 透传不提供加密，跨公网请使用加密隧道。");
         _worker = Task.Run(AcceptLoopAsync);
+        _cursorTimer = new Timer(_ => ExpireCursors(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
 
     private async Task AcceptLoopAsync()
@@ -170,7 +233,9 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 software_version = AppServices.AppVersion,
                 api_version = "1.1",
                 endpoints = new[] { "mappings", "range", "read", "search", "stats", "tail", "context", "capabilities" },
-                pagination = new[] { "offset" },
+                pagination = new[] { "offset", "cursor" },
+                cursor_ttl_seconds = 60,
+                max_idle_cursors = MaxCursors,
                 max_concurrent_requests = MaxConcurrentRequests,
                 max_page_records = 2000,
                 max_response_bytes = MaxResponseBytes,
@@ -230,7 +295,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             return;
         }
         var available = ReplayQuery.GetRange(mapping);
-        if (q["last"] is { } relative)
+        if (q["cursor"] is null && q["last"] is { } relative)
         {
             if (relative.Length < 2 || !long.TryParse(relative[..^1], out var duration) ||
                 duration <= 0 || duration > 365L * 24 * 3600 ||
@@ -248,6 +313,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(30));
             await WriteNeighborhoodAsync(mapping, path, q, available, timeout.Token, json);
+            return;
+        }
+        if ((path.EndsWith("/read") || path.EndsWith("/search")) &&
+            (q["pagination"] == "cursor" || q["cursor"] is not null))
+        {
+            await WriteCursorPageAsync(mapping, path, q, available, json);
             return;
         }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
@@ -359,6 +430,150 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             evicted = available.Evicted,
             end,
         }, 200);
+    }
+
+    private async Task WriteCursorPageAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
+        string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json)
+    {
+        if (q["offset"] is not (null or "0"))
+        { await json(new { error = "cursor_offset_conflict" }, 400); return; }
+
+        string[] signatureKeys = ["keyword", "keywords", "exclude", "operator", "regex", "case", "count_only"];
+        string signature = JsonSerializer.Serialize(new
+        {
+            path, format = mapping.Config.DataLog.Format, encoding = mapping.Config.DataLog.TextEncoding,
+            directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id),
+            filters = signatureKeys.Select(k => q[k]).ToArray()
+        });
+        Func<string, bool> match = _ => true;
+        if (path.EndsWith("/search"))
+        {
+            var terms = q["keywords"] is string keys
+                ? keys.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : string.IsNullOrWhiteSpace(q["keyword"]) ? Array.Empty<string>() : new[] { q["keyword"]! };
+            var excludes = (q["exclude"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (terms.Length == 0 || terms.Length + excludes.Length > 16 ||
+                terms.Concat(excludes).Any(t => Encoding.UTF8.GetByteCount(t) > MaxKeywordBytes) ||
+                q["operator"] is not (null or "and" or "or"))
+            { await json(new { error = "invalid_keywords" }, 400); return; }
+            bool regex = q["regex"] is "1" or "true", sensitive = q["case"] is "1" or "true";
+            var positive = terms.Select(t => BuildKeywordMatch(t, regex, sensitive)).ToArray();
+            var negative = excludes.Select(t => BuildKeywordMatch(t, regex, sensitive)).ToArray();
+            if (positive.Concat(negative).Any(m => m is null))
+            { await json(new { error = "invalid_regex" }, 400); return; }
+            match = text => (q["operator"] == "and" ? positive.All(m => m!(text)) : positive.Any(m => m!(text))) &&
+                !negative.Any(m => m!(text));
+        }
+
+        HistoryCursor cursor;
+        if (q["cursor"] is string key)
+        {
+            var existing = TakeCursor(key);
+            if (existing is null)
+            { await json(new { error = "cursor_expired_or_invalid" }, 409); return; }
+            cursor = existing;
+            if (cursor.MappingId != mapping.Config.Id || cursor.Signature != signature ||
+                (q["start"] is not null && q["start"] != cursor.Start.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
+                (q["end"] is not null && q["end"] != cursor.End.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
+                available.Earliest != cursor.Available.Earliest ||
+                available.HasMissingData != cursor.Available.HasMissingData ||
+                available.Evicted != cursor.Available.Evicted)
+            {
+                cursor.Dispose();
+                await json(new { error = "cursor_invalidated" }, 409); return;
+            }
+        }
+        else
+        {
+            if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) ||
+                start > end || start < -62135596800000L || end > 253402300799999L)
+            { await json(new { error = "invalid_range" }, 400); return; }
+            var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            cursor = new HistoryCursor
+            {
+                MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
+                Start = start, End = end, Available = available,
+                Reader = ReplayQuery.Read(mapping, start, end, lifetime.Token).GetEnumerator()
+            };
+        }
+
+        int limit = int.TryParse(q["limit"], out var n) ? Math.Clamp(n, 1, 2000) : 500;
+        int cap = int.TryParse(q["max_bytes"], out var b) ? Math.Clamp(b, 4096, MaxResponseBytes) : MaxResponseBytes;
+        bool timestamp = q["timestamp"] is "1" or "true";
+        bool countOnly = q["count_only"] is "1" or "true";
+        var rows = new List<object>();
+        long matches = 0;
+        int bytes = 0;
+        string? reason = null, next = null;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            while (true)
+            {
+                _stop.Token.ThrowIfCancellationRequested();
+                if (elapsed.ElapsedMilliseconds >= 30000) { reason = "query_timeout"; break; }
+                if (cursor.Pending is null)
+                {
+                    if (!cursor.Reader.MoveNext()) break;
+                    cursor.Pending = cursor.Reader.Current;
+                }
+                var line = cursor.Pending!;
+                if (!match(line.Text)) { cursor.Pending = null; continue; }
+                if (countOnly) { matches++; cursor.Pending = null; continue; }
+                var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete,
+                    text = line.Text, text_with_timestamp = timestamp ? ReplayQuery.Format(line, true) : null };
+                int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
+                if (rows.Count >= limit || bytes + size > cap - 2048)
+                {
+                    reason = rows.Count >= limit ? "page_limit" : rows.Count == 0 ? "record_too_large" : "response_limit";
+                    break;
+                }
+                rows.Add(row);
+                bytes += size;
+                matches++;
+                cursor.Pending = null;
+            }
+        }
+        catch (RegexMatchTimeoutException) { reason = "regex_timeout"; }
+        catch (OperationCanceledException) { reason = "query_cancelled"; }
+        catch (IOException) { reason = "data_read_error"; }
+        catch
+        {
+            cursor.Dispose();
+            throw;
+        }
+        if (reason is "page_limit" or "response_limit" or "query_timeout" or "record_too_large")
+        {
+            next = SaveCursor(cursor);
+            if (next is null) reason = "cursor_capacity";
+        }
+        if (next is null) cursor.Dispose();
+        var snapshot = cursor.Available;
+        bool loss = snapshot.HasMissingData || (snapshot.Evicted &&
+            (snapshot.Earliest is null || cursor.Start < snapshot.Earliest.Value));
+        await json(new
+        {
+            records = rows, returned_count = rows.Count, matched_count = matches,
+            next_cursor = next, next_offset = (long?)null,
+            status = reason is null && !loss ? "complete" : "partial",
+            truncated = reason is not null, truncated_reason = reason, truncated_note = reason ?? "",
+            requested_start = cursor.Start, requested_end = cursor.End,
+            known_missing_data = snapshot.HasMissingData, evicted = snapshot.Evicted,
+            effective_start = snapshot.Earliest is long first && snapshot.Latest is long last &&
+                first <= cursor.End && last >= cursor.Start ? (long?)Math.Max(first, cursor.Start) : null,
+            effective_end = snapshot.Earliest is long first2 && snapshot.Latest is long last2 &&
+                first2 <= cursor.End && last2 >= cursor.Start ? (long?)Math.Min(last2, cursor.End) : null,
+            end = cursor.End
+        }, 200);
+    }
+
+    private void ClearCursors()
+    {
+        lock (_cursorGate)
+        {
+            foreach (var cursor in _cursors.Values) cursor.Dispose();
+            _cursors.Clear();
+        }
     }
 
     private static async Task WriteNeighborhoodAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
@@ -562,6 +777,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            409 => "Conflict",
             413 => "Content Too Large",
             429 => "Too Many Requests",
             _ => "Internal Server Error",
@@ -601,6 +817,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _stop.Cancel();
+        _cursorTimer?.Dispose();
+        ClearCursors();
         _listener?.Stop();
         if (_worker is not null) await _worker;
     }
