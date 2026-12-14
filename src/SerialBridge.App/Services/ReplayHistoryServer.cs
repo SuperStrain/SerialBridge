@@ -169,7 +169,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 software_version = AppServices.AppVersion,
                 api_version = "1.1",
-                endpoints = new[] { "mappings", "range", "read", "search", "capabilities" },
+                endpoints = new[] { "mappings", "range", "read", "search", "stats", "capabilities" },
                 pagination = new[] { "offset" },
                 max_concurrent_requests = MaxConcurrentRequests,
                 max_page_records = 2000,
@@ -177,18 +177,26 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
-                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes" }
+                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics" }
             }, 200);
             return;
         }
         if (path == "/api/v1/history/mappings")
         {
             await json(AppServices.Manager.Mappings.Select(m => new
-                { mapping_id = m.Config.Id, name = m.Config.Name, tcp_port = m.Config.ListenPort }), 200);
+                {
+                    mapping_id = m.Config.Id, name = m.Config.Name, tcp_port = m.Config.ListenPort,
+                    serial_port = m.Config.PortName, baud_rate = m.Config.BaudRate,
+                    mapping_state = m.State.ToString(), running = m.IsRunning,
+                    history_enabled = m.Config.DataLog.Enabled,
+                    recording = m.Capture?.State == CaptureState.Recording,
+                    recording_state = m.Capture?.State.ToString(),
+                    history_store_exists = File.Exists(Path.Combine(m.Config.DataLog.ReplayDirectory(m.Config.Id), "index.db"))
+                }), 200);
             return;
         }
         // 先判断路由再解析映射：未知路径不应报成 mapping_not_found
-        if (path is not ("/api/v1/history/range" or "/api/v1/history/read" or "/api/v1/history/search"))
+        if (path is not ("/api/v1/history/range" or "/api/v1/history/read" or "/api/v1/history/search" or "/api/v1/history/stats"))
         { await json(new { error = "not_found" }, 404); return; }
         var q = c.Query;
         var mappings = AppServices.Manager.Mappings;
@@ -221,6 +229,20 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             }, 200);
             return;
         }
+        var available = ReplayQuery.GetRange(mapping);
+        if (q["last"] is { } relative)
+        {
+            if (relative.Length < 2 || !long.TryParse(relative[..^1], out var duration) ||
+                duration <= 0 || duration > 365L * 24 * 3600 ||
+                relative[^1] is not ('s' or 'm' or 'h' or 'd') ||
+                q["anchor"] is not (null or "now" or "latest"))
+            { await json(new { error = "invalid_relative_time" }, 400); return; }
+            long factor = relative[^1] switch { 's' => 1000L, 'm' => 60000L, 'h' => 3600000L, _ => 86400000L };
+            var anchor = q["anchor"] == "latest" ? available.Latest : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (anchor is null) { await json(new { error = "no_history" }, 404); return; }
+            q["start"] = (anchor.Value - duration * factor).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            q["end"] = anchor.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
             start < -62135596800000L || end > 253402300799999L)
         { await json(new { error = "invalid_range" }, 400); return; }
@@ -241,11 +263,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         request.CancelAfter(TimeSpan.FromSeconds(30));
+        if (path.EndsWith("/stats"))
+        {
+            await WriteStatsAsync(mapping, q, start, end, available, request.Token, json);
+            return;
+        }
         var lines = new List<object>();
         int bytes = 0;
         int outputLimit = int.TryParse(q["max_bytes"], out var cap) ? Math.Clamp(cap, 4096, MaxResponseBytes) : MaxResponseBytes;
         string? reason = null;
-        var available = ReplayQuery.GetRange(mapping);
         int matched = 0;
         bool more = false;
 
@@ -311,6 +337,65 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             known_missing_data = available.HasMissingData,
             evicted = available.Evicted,
             end,
+        }, 200);
+    }
+
+    private static async Task WriteStatsAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
+        NameValueCollection q, long start, long end, ReplayQuery.Range available,
+        CancellationToken ct, Func<object, int, Task> json)
+    {
+        int bucketCount = int.TryParse(q["buckets"], out var n) ? Math.Clamp(n, 1, 256) : 1;
+        string[] terms = (q["keywords"] ?? q["keyword"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (terms.Length > 16 || terms.Any(t => Encoding.UTF8.GetByteCount(t) > MaxKeywordBytes))
+        { await json(new { error = "invalid_keywords" }, 400); return; }
+        var counts = new long[terms.Length];
+        var first = new long?[terms.Length];
+        var last = new long?[terms.Length];
+        var density = new long[bucketCount];
+        var hits = terms.Select(_ => new long[bucketCount]).ToArray();
+        long[]? raw = null;
+        long total = 0, incomplete = 0;
+        string? reason = null;
+        var comparison = q["case"] is "1" or "true" ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        try
+        {
+            // CountBytes uses an exclusive upper boundary.
+            raw = ReplayQuery.CountBytes(mapping, start, end + 1, bucketCount, ct);
+            foreach (var line in ReplayQuery.Read(mapping, start, end, ct))
+            {
+                ct.ThrowIfCancellationRequested();
+                int bucket = (int)Math.Clamp((line.UtcMs - start) / (double)(end - start + 1) * bucketCount, 0, bucketCount - 1);
+                if (!line.Complete) { incomplete++; continue; }
+                total++;
+                density[bucket]++;
+                for (int i = 0; i < terms.Length; i++)
+                {
+                    if (!line.Text.Contains(terms[i], comparison)) continue;
+                    counts[i]++;
+                    hits[i][bucket]++;
+                    first[i] = first[i] is long a ? Math.Min(a, line.UtcMs) : line.UtcMs;
+                    last[i] = last[i] is long b ? Math.Max(b, line.UtcMs) : line.UtcMs;
+                }
+            }
+        }
+        catch (OperationCanceledException) { reason = "query_timeout"; }
+        bool complete = reason == null && !available.HasMissingData &&
+            !(available.Evicted && (available.Earliest is null || start < available.Earliest.Value));
+        await json(new
+        {
+            status = complete ? "complete" : "partial",
+            truncated = reason != null, truncated_reason = reason,
+            known_missing_data = available.HasMissingData, evicted = available.Evicted,
+            requested_start = start, requested_end = end,
+            total_lines = total, incomplete_lines = incomplete,
+            raw_bytes = raw?.Sum(), raw_bytes_by_bucket = raw,
+            bucket_count = bucketCount, lines_by_bucket = density,
+            keywords = terms.Select((term, i) => new
+            {
+                keyword = term, matching_lines = counts[i], first_utc_ms = first[i],
+                last_utc_ms = last[i], matches_by_bucket = hits[i]
+            }),
+            counting_method = "complete_lines; literal keyword matches counted once per line; inclusive requested range"
         }, 200);
     }
 
