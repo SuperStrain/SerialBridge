@@ -71,10 +71,18 @@ public static class AppServices
             try { Discovery.Start(); }
             catch (Exception ex) { LogX.Error("局域网发现服务启动失败：" + ex.Message, ex); }
         }
-        if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken))
-            Settings.General.ReplayApiToken = GeneralSettings.DefaultReplayApiToken;
         try
         {
+            if (ConfigStore.LoadFailed)
+                throw new InvalidOperationException("配置加载失败，历史日志服务未启动。");
+            if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken) ||
+                Settings.General.ReplayApiToken == GeneralSettings.DefaultReplayApiToken)
+            {
+                Settings.General.ReplayApiToken = Convert.ToHexString(
+                    System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                // 此时映射尚未恢复，直接保存已加载的配置，避免覆盖映射列表。
+                ConfigStore.Save(Settings);
+            }
             _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
                 Settings.General.ReplayApiRemote);
             _historyServer.Start();
