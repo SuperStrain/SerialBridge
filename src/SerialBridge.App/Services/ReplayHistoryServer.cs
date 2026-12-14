@@ -699,6 +699,23 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             cursor.Dispose();
             clientToken.ThrowIfCancellationRequested();
         }
+        // Check destructive changes again after reading, including a clear or
+        // eviction that happened within the current segment.
+        ReplayQuery.Range current;
+        try { current = ReplayQuery.GetRange(mapping); }
+        catch
+        {
+            cursor.Dispose();
+            throw;
+        }
+        if (current.Revision != cursor.Available.Revision ||
+            current.HasMissingData != cursor.Available.HasMissingData ||
+            current.Evicted != cursor.Available.Evicted)
+        {
+            cursor.Dispose();
+            await json(new { error = "cursor_invalidated" }, 409);
+            return;
+        }
         if (!cursor.Lifetime.IsCancellationRequested && reason is ("page_limit" or "response_limit" or "query_timeout" or "record_too_large" or "match_limit"))
         {
             next = SaveCursor(cursor);
