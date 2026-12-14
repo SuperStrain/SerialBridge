@@ -168,38 +168,44 @@ public sealed class ReplaySegmentStore : IDisposable
         _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, size));
     }
 
-    // Open read handles under the same lock as pruning. Delete sharing keeps
-    // the snapshot readable even if the segment expires during enumeration.
-    // Sealing on the read path uses buffered flush only: queries must not pay
-    // for an fsync every drag of the timeline. Segments deleted externally are
-    // skipped so a query reports less data instead of failing outright.
+    // Freeze the segment manifest under the capture lock. Strict API reads
+    // open only one segment at a time and fail if the manifest is invalidated,
+    // rather than pinning every file against disk reclamation between pages.
     public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default, bool strict = false)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
-        var handles = new List<FileStream>();
-        try
+        IReadOnlyList<ReplaySegmentIndex.Segment> manifest;
+        long revision;
+        lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Seal(flushToDisk: false);
+            manifest = _index.Find(startUtcMs, endUtcMs);
+            revision = _index.Revision;
+        }
+        foreach (var segment in manifest)
+        {
+            ct.ThrowIfCancellationRequested();
+            FileStream? handle = null;
             lock (_gate)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                Seal(flushToDisk: false);
-                foreach (var segment in _index.Find(startUtcMs, endUtcMs))
+                if (strict && _index.Revision != revision)
+                    throw new IOException("Replay snapshot invalidated");
+                var path = FilePath(segment.Id, ".seg");
+                try
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var path = FilePath(segment.Id, ".seg");
-                    if (!File.Exists(path))
-                    {
-                        if (strict) throw new IOException("Replay snapshot segment is missing");
-                        continue;
-                    }
-                    handles.Add(new FileStream(path, FileMode.Open,
-                        FileAccess.Read, FileShare.Read | FileShare.Delete));
+                    handle = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.Read | FileShare.Delete);
                 }
+                catch (FileNotFoundException) when (!strict) { }
+                catch (DirectoryNotFoundException) when (!strict) { }
             }
-            foreach (var handle in handles)
+            if (handle is null) continue;
+            using (handle)
+            using (var reader = new BinaryReader(handle))
             {
-                using var reader = new BinaryReader(handle);
-                var segmentId = Guid.ParseExact(Path.GetFileNameWithoutExtension(handle.Name), "N");
+                if (strict && handle.Length != segment.SizeBytes)
+                    throw new IOException("Replay snapshot segment size changed");
                 while (handle.Position < handle.Length)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -209,11 +215,10 @@ public sealed class ReplaySegmentStore : IDisposable
                         break;
                     }
                     if (record!.UtcMs >= startUtcMs && record.UtcMs <= endUtcMs)
-                        yield return record with { SegmentId = segmentId };
+                        yield return record with { SegmentId = segment.Id };
                 }
             }
         }
-        finally { foreach (var handle in handles) handle.Dispose(); }
     }
 
     // Allocation-free scan for statistics (density buckets): visits each
