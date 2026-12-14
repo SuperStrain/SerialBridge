@@ -769,7 +769,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 { await json(new { error = "invalid_anchor" }, 400); return; }
                 if (anchor < -62135596800000L || anchor > 253402300800000L)
                 { await json(new { error = "invalid_anchor" }, 400); return; }
-                rows.AddRange(ReplayQuery.ReadLastLines(mapping, anchor, Limit("limit", 100), ct));
+                rows.AddRange(ReplayQuery.ReadLastLines(mapping, anchor, Limit("limit", 100), ct, strict: true));
             }
             else
             {
@@ -826,9 +826,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         await json(new
         {
-            records, returned_count = records.Count, status = reason == null && !available.HasMissingData ? "complete" : "partial",
+            records, returned_count = records.Count, status = reason == null && !available.HasMissingData && !available.Evicted ? "complete" : "partial",
             truncated = reason != null, truncated_reason = reason,
-            known_missing_data = available.HasMissingData, evicted = available.Evicted
+            known_missing_data = available.HasMissingData, evicted = available.Evicted,
+            persisted_dropped_blocks = available.DroppedBlocks, persisted_dropped_bytes = available.DroppedBytes
         }, 200);
     }
 
