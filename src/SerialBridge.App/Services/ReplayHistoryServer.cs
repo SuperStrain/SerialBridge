@@ -289,6 +289,21 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
+                relative_time_max_days = 365,
+                max_search_terms = 16,
+                max_keyword_utf8_bytes = MaxKeywordBytes,
+                max_search_context_lines = 100,
+                max_stats_buckets = 256,
+                parameters = new
+                {
+                    mappings = Array.Empty<string>(), range = new[] { "mapping_id", "mapping_port" },
+                    read = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "pagination", "cursor", "offset", "order", "limit", "max_bytes", "timestamp" },
+                    search = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "pagination", "cursor", "offset", "order", "limit", "max_bytes", "timestamp", "keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines", "max_matches" },
+                    stats = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "keyword", "keywords", "case", "buckets" },
+                    tail = new[] { "mapping_id", "mapping_port", "before", "limit", "max_records", "max_bytes" },
+                    context = new[] { "mapping_id", "mapping_port", "record_id", "utc_ms", "before_lines", "after_lines", "max_records", "max_bytes" },
+                    capabilities = Array.Empty<string>()
+                },
                 features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches", "descending" }
             }, 200);
             return;
@@ -358,6 +373,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 q["anchor"] is not (null or "now" or "latest"))
             { await json(new { error = "invalid_relative_time" }, 400); return; }
             long factor = relative[^1] switch { 's' => 1000L, 'm' => 60000L, 'h' => 3600000L, _ => 86400000L };
+            if (duration > 365L * 86400000 / factor || q["start"] is not null || q["end"] is not null)
+            { await json(new { error = "invalid_relative_time" }, 400); return; }
             var anchor = q["anchor"] == "latest" ? available.Latest : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (anchor is null) { await json(new { error = "no_history" }, 404); return; }
             q["start"] = (anchor.Value - duration * factor).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -370,6 +387,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             await WriteNeighborhoodAsync(mapping, path, q, available, timeout.Token, json);
             return;
         }
+        if (q["pagination"] is not (null or "offset" or "cursor"))
+        { await json(new { error = "invalid_pagination" }, 400); return; }
         if (q["order"] is not (null or "asc" or "desc"))
         { await json(new { error = "invalid_order" }, 400); return; }
         if ((path.EndsWith("/read") || path.EndsWith("/search")) &&
@@ -465,7 +484,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             more = true;
             reason = "regex_timeout";
         }
-        bool canContinue = more && lines.Count > 0 && reason != "regex_timeout";
+        catch (IOException)
+        {
+            more = true;
+            reason = "data_read_error";
+        }
+        bool canContinue = lines.Count > 0 && reason is ("page_limit" or "response_limit" or "query_timeout");
         await json(new
         {
             records = lines,
