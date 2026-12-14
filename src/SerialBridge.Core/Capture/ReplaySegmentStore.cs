@@ -1,4 +1,6 @@
 using System.IO;
+using System.Text.Json;
+using SerialBridge.Core.Logging;
 
 namespace SerialBridge.Core.Capture;
 
@@ -385,21 +387,81 @@ public sealed class ReplaySegmentStore : IDisposable
         }
     }
 
-    /// <summary>清理不属于任何现存映射的孤儿回溯目录（旧版本删除映射时
-    /// 不清理所留）。仅删除目录名为 32 位十六进制映射 ID 且不在 liveIds
-    /// 内的子目录，其余内容一律不碰。返回删除的目录数。</summary>
-    public static int SweepOrphanDirectories(string root, IReadOnlySet<Guid> liveIds)
+    /// <summary>孤儿回溯目录宽限期：配置暂时未引用（导入/恢复/重建/临时替换）
+    /// 不代表用户要丢弃历史，只有持续孤儿超过该期限才认定可清理。</summary>
+    public static readonly TimeSpan OrphanGracePeriod = TimeSpan.FromDays(7);
+    private const string OrphanMarkFile = "serialbridge-orphan.json";
+
+    /// <summary>孤儿清扫结果：Removed=已删除目录数，Marked=新标记孤儿数，
+    /// Restored=恢复引用而清除标记的目录数。</summary>
+    public readonly record struct OrphanSweepResult(int Removed, int Marked, int Restored);
+
+    /// <summary>清理不属于任何现存映射的回溯目录（旧版本删除映射时所留、
+    /// 或配置暂时未引用）。仅处理目录名为 32 位十六进制映射 ID 的子目录，
+    /// 其余内容一律不碰。
+    ///
+    /// 安全语义：未引用的目录不立即删除，而是写入孤儿标记（记录首次确认
+    /// 时间，与目录修改时间无关）；孤儿持续超过 <see cref="OrphanGracePeriod"/>
+    /// 才删除。映射恢复引用时清除标记（取消孤儿状态）。标记损坏时按当前
+    /// 时间重置——宁可多宽限，不可误删。用户删除映射时选择“删除历史”、
+    /// 清空历史与容量淘汰均不走此路径，行为不变。</summary>
+    public static OrphanSweepResult SweepOrphanDirectories(string root, IReadOnlySet<Guid> liveIds,
+        DateTimeOffset? utcNow = null, TimeSpan? gracePeriod = null)
     {
-        if (!Directory.Exists(root)) return 0;
-        var removed = 0;
+        if (!Directory.Exists(root)) return default;
+        var now = utcNow ?? DateTimeOffset.UtcNow;
+        var grace = gracePeriod ?? OrphanGracePeriod;
+        int removed = 0, marked = 0, restored = 0;
         foreach (var dir in Directory.EnumerateDirectories(root))
         {
             var name = Path.GetFileName(dir);
-            if (!Guid.TryParseExact(name, "N", out var id) || liveIds.Contains(id)) continue;
-            try { Directory.Delete(dir, recursive: true); removed++; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            if (!Guid.TryParseExact(name, "N", out var id)) continue;
+            var markPath = Path.Combine(dir, OrphanMarkFile);
+            if (liveIds.Contains(id))
+            {
+                // 恢复引用：取消孤儿状态，宽限期从头计算不再累积
+                if (File.Exists(markPath))
+                {
+                    try { File.Delete(markPath); restored++; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                continue;
+            }
+            long sinceMs;
+            try
+            {
+                sinceMs = JsonSerializer.Deserialize<long>(File.ReadAllText(markPath));
+            }
+            catch (Exception ex) when (ex is IOException or JsonException)
+            {
+                // 无标记（首次确认孤儿）或标记损坏：以当前时间重置，重新宽限
+                sinceMs = 0;
+            }
+            if (sinceMs <= 0)
+            {
+                try
+                {
+                    File.WriteAllText(markPath, JsonSerializer.Serialize(now.ToUnixTimeMilliseconds()));
+                    marked++;
+                    LogX.Info($"回溯目录 {name} 已无映射引用，标记孤儿并保留 {grace.Days} 天（到期后清理）");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                continue;
+            }
+            var since = DateTimeOffset.FromUnixTimeMilliseconds(sinceMs);
+            if (now - since < grace) continue;   // 宽限期内：保留
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                removed++;
+                LogX.Info($"已清理孤儿回溯目录：{Path.Combine(root, name)}（孤儿超过 {grace.Days} 天，自 {since:u} 起无映射引用）");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogX.Warn($"孤儿回溯目录清理失败（已保留）：{Path.Combine(root, name)}：{ex.Message}");
+            }
         }
-        return removed;
+        return new OrphanSweepResult(removed, marked, restored);
     }
 
     /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引，恢复到空库状态。

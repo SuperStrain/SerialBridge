@@ -99,9 +99,16 @@ public static class AppServices
     /// <summary>
     /// 启动时恢复所有已保存的映射；其中勾选了“自动运行”且允许恢复的映射自动启动。
     /// </summary>
-    /// <summary>清理不属于任何现存映射的孤儿回溯目录（后台执行，不阻塞启动）。</summary>
+    /// <summary>清理不属于任何现存映射的孤儿回溯目录（后台执行，不阻塞启动）。
+    /// 未引用目录按 7 天宽限期处理（见 SweepOrphanDirectories）；配置加载失败
+    /// 时映射清单不可信（可能为空），直接跳过清扫以免误删历史。</summary>
     public static void SweepOrphanReplayDirectories()
     {
+        if (ConfigStore.LoadFailed)
+        {
+            LogX.Warn("配置文件加载失败，本次跳过孤儿回溯目录清理（防止误删历史日志）。");
+            return;
+        }
         try
         {
             var liveIds = Settings.Mappings.Select(m => m.Id).ToHashSet();
@@ -114,8 +121,13 @@ public static class AppServices
                     roots.Add(Path.Combine(m.DataLog.Directory, "SerialBridge-replay"));
             foreach (var root in roots)
             {
-                var removed = ReplaySegmentStore.SweepOrphanDirectories(root, liveIds);
-                if (removed > 0) LogX.Info($"已清理孤儿回溯目录 {removed} 个");
+                var result = ReplaySegmentStore.SweepOrphanDirectories(root, liveIds);
+                if (result.Marked > 0)
+                    LogX.Info($"孤儿回溯目录新标记 {result.Marked} 个（7 天宽限期内保留）");
+                if (result.Restored > 0)
+                    LogX.Info($"回溯目录恢复映射引用，取消孤儿标记 {result.Restored} 个");
+                if (result.Removed > 0)
+                    LogX.Info($"已清理孤儿回溯目录 {result.Removed} 个（宽限期已满）");
             }
         }
         catch (Exception ex) { LogX.Warn($"孤儿回溯目录清理失败：{ex.Message}"); }

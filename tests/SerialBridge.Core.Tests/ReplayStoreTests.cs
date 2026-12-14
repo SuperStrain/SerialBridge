@@ -56,7 +56,7 @@ public sealed class ReplayStoreTests : IDisposable
     }
 
     [Fact]
-    public void SweepOrphanDirectories_RemovesOrphans_KeepsLiveAndNonGuid()
+    public void SweepOrphanDirectories_MarksOrphansWithGrace_KeepsLiveAndNonGuid()
     {
         var root = Path.Combine(_dir, "captures");
         var liveId = Guid.NewGuid();
@@ -72,15 +72,99 @@ public sealed class ReplayStoreTests : IDisposable
         File.WriteAllText(Path.Combine(liveDir, "data.txt"), "keep");
         Directory.CreateDirectory(nonGuid);
 
-        var removed = ReplaySegmentStore.SweepOrphanDirectories(
-            root, new HashSet<Guid> { liveId });
-
-        Assert.Equal(2, removed);
+        // 首次清扫：孤儿只标记不删除，宽限期内保留
+        var first = ReplaySegmentStore.SweepOrphanDirectories(
+            root, new HashSet<Guid> { liveId }, utcNow: DateTimeOffset.UtcNow);
+        Assert.Equal(0, first.Removed);
+        Assert.Equal(2, first.Marked);
+        Assert.True(Directory.Exists(orphanEmpty));
+        Assert.True(Directory.Exists(orphanData));
+        Assert.True(File.Exists(Path.Combine(orphanData, "index.db")));
         Assert.True(Directory.Exists(liveDir));
         Assert.True(File.Exists(Path.Combine(liveDir, "data.txt")));
         Assert.True(Directory.Exists(nonGuid));
+        Assert.False(File.Exists(Path.Combine(liveDir, "serialbridge-orphan.json")));   // 引用中不标记
+
+        // 宽限期未满：仍保留。注意 liveIds 为空时，原映射目录也合法地成为
+        // 新孤儿并获得自己的宽限标记（这正是“配置为空/暂时丢失”场景的保护）
+        var within = ReplaySegmentStore.SweepOrphanDirectories(
+            root, new HashSet<Guid>(), utcNow: DateTimeOffset.UtcNow.AddDays(6));
+        Assert.Equal(0, within.Removed);
+        Assert.Equal(1, within.Marked);   // liveDir 新标记
+        Assert.True(Directory.Exists(orphanData));
+        Assert.True(Directory.Exists(liveDir));
+
+        // 宽限期已满（基于标记时间，与目录修改时间无关）：删除两个原孤儿；
+        // liveDir 自身标记于 +6 天，尚未满 7 天，保留
+        var expired = ReplaySegmentStore.SweepOrphanDirectories(
+            root, new HashSet<Guid>(), utcNow: DateTimeOffset.UtcNow.AddDays(8));
+        Assert.Equal(2, expired.Removed);
         Assert.False(Directory.Exists(orphanEmpty));
         Assert.False(Directory.Exists(orphanData));
+        Assert.True(Directory.Exists(liveDir));   // 自己的宽限期未满
+    }
+
+    [Fact]
+    public void SweepOrphanDirectories_RestoredReference_ClearsMarkAndResetsGrace()
+    {
+        var root = Path.Combine(_dir, "captures");
+        var id = Guid.NewGuid();
+        var dir = Path.Combine(root, id.ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mark = Path.Combine(dir, "serialbridge-orphan.json");
+
+        ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid>(), utcNow: DateTimeOffset.UtcNow);
+        Assert.True(File.Exists(mark));
+
+        // 6 天后恢复引用：标记清除；随后再次失去引用时宽限从零重新计算
+        ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid> { id },
+            utcNow: DateTimeOffset.UtcNow.AddDays(6));
+        Assert.False(File.Exists(mark));
+
+        ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid>(),
+            utcNow: DateTimeOffset.UtcNow.AddDays(6).AddSeconds(1));
+        Assert.True(File.Exists(mark));
+        Assert.True(Directory.Exists(dir));   // 重新宽限，未删除
+
+        // 若未恢复引用，原标记满 7 天会删；但重新标记后 6 天+1 秒不足 7 天
+        var again = ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid>(),
+            utcNow: DateTimeOffset.UtcNow.AddDays(6).AddSeconds(2));
+        Assert.Equal(0, again.Removed);
+        Assert.True(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public void SweepOrphanDirectories_CorruptMark_ResetsGraceInsteadOfDeleting()
+    {
+        var root = Path.Combine(_dir, "captures");
+        var id = Guid.NewGuid();
+        var dir = Path.Combine(root, id.ToString("N"));
+        Directory.CreateDirectory(dir);
+        // 伪造损坏标记：无法解析 → 视为无标记，以当前时间重置（宁可多宽限）
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "serialbridge-orphan.json"), "not-json{{");
+
+        var result = ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid>(),
+            utcNow: DateTimeOffset.UtcNow);
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(1, result.Marked);   // 重置并重新标记
+        Assert.True(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public void SweepOrphanDirectories_MarkTimeNotDirectoryTime_DecidesExpiry()
+    {
+        var root = Path.Combine(_dir, "captures");
+        var id = Guid.NewGuid();
+        var dir = Path.Combine(root, id.ToString("N"));
+        Directory.CreateDirectory(dir);
+        // 目录修改时间伪装成很久以前：删除决策只看标记时间
+        Directory.SetLastWriteTimeUtc(dir, DateTimeOffset.UtcNow.AddDays(-30).UtcDateTime);
+
+        var first = ReplaySegmentStore.SweepOrphanDirectories(root, new HashSet<Guid>(),
+            utcNow: DateTimeOffset.UtcNow);
+        Assert.Equal(0, first.Removed);   // 目录再旧，首次确认也只标记
+        Assert.True(Directory.Exists(dir));
     }
 
     [Fact]
