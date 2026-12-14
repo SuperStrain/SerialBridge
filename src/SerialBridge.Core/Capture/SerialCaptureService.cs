@@ -231,7 +231,7 @@ public sealed class SerialCaptureService : IDisposable
                             await WriteEntryAsync(e, ct);
                             if (_replay is not null && DateTime.UtcNow >= _nextReplayPublish)
                             {
-                                _replay.Flush();
+                                _replay.Publish();   // 发布活跃分段范围，不封存：避免海量小分段
                                 _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
                             }
                         }
@@ -258,7 +258,7 @@ public sealed class SerialCaptureService : IDisposable
                         _replay.FlushBuffer();
                         if (DateTime.UtcNow >= _nextReplayPublish)
                         {
-                            _replay.Flush();
+                            _replay.Publish();   // 同上：发布而不封存
                             _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
                         }
                         if (DateTime.UtcNow >= _nextPrune)

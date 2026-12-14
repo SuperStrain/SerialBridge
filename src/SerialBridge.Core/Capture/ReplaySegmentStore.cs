@@ -48,7 +48,8 @@ public sealed class ReplaySegmentStore : IDisposable
         foreach (var segment in _index.Find(long.MinValue, long.MaxValue))
         {
             seen.Add(segment.Id);
-            if (!File.Exists(FilePath(segment.Id, ".seg")))
+            // 索引行可能指向尚未封存的活跃分段（Publish 写入），两个路径都不在才算缺失
+            if (!File.Exists(FilePath(segment.Id, ".seg")) && !File.Exists(FilePath(segment.Id, ".pending")))
             {
                 _index.MarkMissing();
                 _index.Remove(segment.Id);
@@ -153,6 +154,21 @@ public sealed class ReplaySegmentStore : IDisposable
         }
     }
 
+    /// <summary>周期性发布：把活跃分段的当前字节范围写入索引，不封存文件。
+    /// 分段只追加字节，已发布范围内的记录与 record_id 不变；分段仍按
+    /// 4MB/60 秒上限正常封存。这是查询侧看到最新日志的方式——按 5 秒周期
+    /// 调用（采集线程），避免每个数据块都封存成一个小文件。</summary>
+    public void Publish()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_stream is null) return;
+            _stream.Flush(flushToDisk: false);
+            _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, _stream.Position));
+        }
+    }
+
     private void Seal(bool flushToDisk)
     {
         if (_stream == null) return;
@@ -177,7 +193,7 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!publishedOnly) Seal(flushToDisk: false);
+            if (!publishedOnly) Publish();
             return new Snapshot(_index.Find(long.MinValue, long.MaxValue), _index.Revision,
                 HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes, _index.GetLoss());
         }
@@ -196,7 +212,7 @@ public sealed class ReplaySegmentStore : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (snapshot is null)
             {
-                if (!strict) Seal(flushToDisk: false);
+                if (!strict) Publish();
                 manifest = _index.Find(startUtcMs, endUtcMs);
                 revision = _index.Revision;
             }
@@ -214,22 +230,37 @@ public sealed class ReplaySegmentStore : IDisposable
             {
                 if (strict && _index.Revision != revision)
                     throw new IOException("Replay snapshot invalidated");
-                var path = FilePath(segment.Id, ".seg");
+                // 已封存分段用 .seg；索引行也可能指向尚未封存的活跃分段（.pending，
+                // 由 Publish 周期写入）。封存只是重命名，两个路径都要尝试。
                 try
                 {
-                    handle = new FileStream(path, FileMode.Open, FileAccess.Read,
-                        FileShare.Read | FileShare.Delete);
+                    handle = new FileStream(FilePath(segment.Id, ".seg"), FileMode.Open, FileAccess.Read,
+                        FileShare.Read | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
                 }
-                catch (FileNotFoundException) when (!strict) { }
-                catch (DirectoryNotFoundException) when (!strict) { }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                if (handle is null)
+                {
+                    try
+                    {
+                        // 活跃分段的写方持有写句柄：共享模式必须允许其继续写入
+                        handle = new FileStream(FilePath(segment.Id, ".pending"), FileMode.Open, FileAccess.Read,
+                            FileShare.Read | FileShare.Write | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+                    }
+                    catch (FileNotFoundException) when (!strict) { }
+                    catch (DirectoryNotFoundException) when (!strict) { }
+                }
             }
             if (handle is null) continue;
             using (handle)
             using (var reader = new BinaryReader(handle))
             {
-                if (strict && handle.Length != segment.SizeBytes)
+                // 分段只追加：文件比清单记录长是正常的（快照后又写入了新记录），
+                // 只按快照时的字节范围读取——该范围内内容不变；变短才是损坏。
+                if (strict && handle.Length < segment.SizeBytes)
                     throw new IOException("Replay snapshot segment size changed");
-                while (handle.Position < handle.Length)
+                var limit = strict ? Math.Min(handle.Length, segment.SizeBytes) : handle.Length;
+                while (handle.Position < limit)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (!TryRead(reader, out var record))
@@ -255,14 +286,22 @@ public sealed class ReplaySegmentStore : IDisposable
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                Seal(flushToDisk: false);
+                Publish();
                 foreach (var segment in _index.Find(startUtcMs, endUtcMs))
                 {
                     ct.ThrowIfCancellationRequested();
                     var path = FilePath(segment.Id, ".seg");
-                    if (!File.Exists(path)) continue;
+                    var pending = path.EndsWith(".pending", StringComparison.OrdinalIgnoreCase);
+                    if (!File.Exists(path))
+                    {
+                        path = FilePath(segment.Id, ".pending");   // 活跃分段（Publish 的索引行）
+                        pending = File.Exists(path);
+                        if (!pending) continue;
+                    }
                     handles.Add(new FileStream(path, FileMode.Open,
-                        FileAccess.Read, FileShare.Read | FileShare.Delete));
+                        FileAccess.Read,
+                        pending ? FileShare.Read | FileShare.Write | FileShare.Delete : FileShare.Read | FileShare.Delete,
+                        64 * 1024, FileOptions.SequentialScan));
                 }
             }
             var buffer = new byte[MaxRecordBytes];
@@ -298,7 +337,7 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal(flushToDisk: false);
+            Publish();
             return _index.Find(startUtcMs, endUtcMs);
         }
     }
@@ -311,12 +350,13 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Seal(flushToDisk: false);
+            Publish();
             var segments = _index.Find(long.MinValue, long.MaxValue);
             var total = segments.Sum(s => s.SizeBytes);
             foreach (var segment in segments)
             {
                 if (total <= maxBytes) break;
+                if (segment.Id == _id && _stream is not null) continue;   // 活跃分段不可淘汰
                 try { File.Delete(FilePath(segment.Id, ".seg")); }
                 catch (IOException) { continue; }   // 外部占用：保留，下轮再试
                 _index.Remove(segment.Id, evicted: true);

@@ -245,4 +245,47 @@ public sealed class ReplayStoreTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => store.Read(0, long.MaxValue).Any());
         Assert.Throws<ObjectDisposedException>(() => store.Append(2000, 0, Payload1));
     }
+
+    [Fact]
+    public void Publish_ExposesPendingExtent_WithoutSealing_AndKeepsRecordId()
+    {
+        using (var store = new ReplaySegmentStore(_dir, segmentBytes: 4 * 1024 * 1024))
+        {
+            store.Append(1000, 0, Payload1);
+            store.Publish();   // 周期发布：活跃分段进入索引，但不产生 .seg 文件
+
+            var snapshot = store.CaptureSnapshot(publishedOnly: true);
+            var live = Assert.Single(snapshot.Segments);
+            Assert.True(live.SizeBytes > 0);
+            Assert.Empty(Directory.EnumerateFiles(Path.Combine(_dir, "segments"), "*.seg"));
+            Assert.Single(Directory.EnumerateFiles(Path.Combine(_dir, "segments"), "*.pending"));
+
+            var published = store.Read(0, long.MaxValue, strict: true, snapshot: snapshot).Single();
+            store.Append(2000, 0, Payload2);   // 快照之后活跃分段继续增长
+            store.Publish();
+            // 旧快照的严格读取仍只看到发布时的字节范围，定位字段不因后续写入改变
+            var again = store.Read(0, long.MaxValue, strict: true, snapshot: snapshot).Single();
+            Assert.Equal(published.SegmentId, again.SegmentId);
+            Assert.Equal(published.FileOffset, again.FileOffset);
+
+            store.Flush();   // 封存同一分段：文件重命名为 .seg，record_id 保持不变
+            var sealedRow = store.Read(0, long.MaxValue, strict: true, snapshot: store.CaptureSnapshot(publishedOnly: true))
+                .Where(r => r.UtcMs == 1000).Single();
+            Assert.Equal(published.SegmentId, sealedRow.SegmentId);
+            Assert.Equal(published.FileOffset, sealedRow.FileOffset);
+        }
+    }
+
+    [Fact]
+    public void Prune_SkipsActiveLiveSegment()
+    {
+        using var store = new ReplaySegmentStore(_dir, segmentBytes: 4 * 1024 * 1024);
+        store.Append(1000, 0, Payload1);
+        store.Publish();
+
+        store.Prune(maxBytes: 0);   // 活跃分段不可淘汰：即使容量为 0 也保留
+
+        Assert.Single(store.Read(0, long.MaxValue));
+        Assert.False(store.HasEvicted);
+    }
 }
