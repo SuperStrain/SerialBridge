@@ -104,7 +104,7 @@ public sealed class ReplayHistoryServerTests
 
         const string body = "{\"error\":\"too_many_requests\"}";
         Assert.Equal("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=utf-8\r\n" +
-                     $"Content-Length: {Encoding.UTF8.GetByteCount(body)}\r\nConnection: close\r\n\r\n{body}",
+                     $"Content-Length: {Encoding.UTF8.GetByteCount(body)}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{body}",
             Encoding.ASCII.GetString(response.ToArray()));
     }
 
