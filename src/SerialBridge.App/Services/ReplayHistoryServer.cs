@@ -12,7 +12,7 @@ using SerialBridge.Core.Logging;
 namespace SerialBridge.App.Services;
 
 /// <summary>
-/// 只读历史日志服务：默认仅监听回环地址；主动开启局域网访问后监听所有网卡，
+/// 只读历史日志服务：默认监听所有 IPv4 网卡；关闭局域网访问后仅监听回环地址，
 /// 任何访问都必须携带 Bearer 令牌。历史查询不占用实时串口客户端名额，
 /// 也不接受任何设备控制语义（GET only、无路径参数）。
 /// 基于 TcpListener 自实现极简 HTTP：HttpListener 的非回环前缀需要 netsh URL ACL
@@ -110,7 +110,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
     }
 
-    public ReplayHistoryServer(int port, string token, bool remoteAccess = false)
+    public ReplayHistoryServer(int port, string token, bool remoteAccess = true)
     {
         if (port is < 1024 or > 65535 || string.IsNullOrWhiteSpace(token))
             throw new ArgumentException("Invalid history service configuration");
@@ -136,7 +136,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         _listener = new TcpListener(_remote ? IPAddress.Any : IPAddress.Loopback, _port);
         _listener.Start();
         if (_remote)
-            LogX.Info("历史日志 API 已开启局域网访问（必须携带令牌认证）；原始 TCP 透传不提供加密，跨公网请使用加密隧道。");
+            LogX.Info("历史日志 API 已开启局域网访问（必须携带令牌认证）；默认令牌为公开值，仅建议在可信局域网使用。HTTP 不提供加密，不建议直接暴露至公网。");
         _worker = Task.Run(AcceptLoopAsync);
         _cursorTimer = new Timer(_ => ExpireCursors(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
