@@ -87,20 +87,24 @@ public sealed class ReplaySegmentIndex
 
     public bool HasMissingData => ReadFlag("missing");
 
-    private bool ReadFlag(string key)
+    public long Revision => ReadMetadata("revision");
+
+    private bool ReadFlag(string key) => ReadMetadata(key) != 0;
+
+    private long ReadMetadata(string key)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT Value FROM ReplayMetadata WHERE Key=$key;";
         cmd.Parameters.AddWithValue("$key", key);
-        return cmd.ExecuteScalar() is long value && value != 0;
+        return cmd.ExecuteScalar() is long value ? value : 0;
     }
 
     public void MarkMissing()
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('missing', 1);";
+        cmd.CommandText = "INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('missing', 1); INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1;";
         cmd.ExecuteNonQuery();
     }
 
@@ -113,6 +117,7 @@ public sealed class ReplaySegmentIndex
         cmd.CommandText = evicted
             ? "DELETE FROM ReplaySegments WHERE Id=$id; INSERT OR REPLACE INTO ReplayMetadata(Key, Value) VALUES('evicted', 1);"
             : "DELETE FROM ReplaySegments WHERE Id=$id;";
+        cmd.CommandText += " INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1;";
         cmd.Parameters.AddWithValue("$id", id.ToString("N"));
         cmd.ExecuteNonQuery();
         tx.Commit();
@@ -123,7 +128,7 @@ public sealed class ReplaySegmentIndex
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayMetadata; COMMIT;";
+        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayMetadata WHERE Key <> 'revision'; INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1; COMMIT;";
         cmd.ExecuteNonQuery();
     }
 }
