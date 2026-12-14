@@ -25,7 +25,7 @@
 | 参数 | 说明 |
 |---|---|
 | start、end | UTC 毫秒，包含两端；绝对范围必须成对提供 |
-| last | 相对时间，例如 10m、1h、1d；s/m/h/d |
+| last | 相对时间，例如 10m、1h、1d；s/m/h/d，最多 365 天，不与 start/end 混用 |
 | anchor | now（默认，服务端时钟）或 latest（最后日志时间） |
 | limit | read/search 单页记录数 1–2000，默认 500 |
 | offset | 旧版分页，默认 0 |
@@ -52,7 +52,7 @@ search 的包含及排除关键词合计最多 16 个。stats 使用普通子串
 tail：limit（默认 100，0–2000）及 before（UTC 毫秒，严格小于该时间；省略为最新日志）。
 context：record_id 或 utc_ms（二选一；ID 优先，时间定位首个不早于指定时间的记录）；
 before_lines、after_lines（默认各 20，0–2000）。两接口支持 max_records、max_bytes。
-超过预算返回部分结果；当前不提供 neighborhood 专用续读游标。
+超过预算返回部分结果；当前不提供 neighborhood 专用续读游标。context 返回 anchor_found，用于区分定位成功与扫描超时；完整扫描未命中返回 HTTP 404。Tail 和 Context 使用固定分段快照与字节级记录 ID。
 
 ## 返回字段
 
@@ -62,7 +62,7 @@ range 返回 earliest_utc_ms、latest_utc_ms（无记录时 null）、size_bytes
 capacity_bytes、evicted、known_missing_data、storage_revision、recording、dropped_blocks、
 gap_count、gaps、evicted_note、missing_note，以及 persisted_dropped_blocks、persisted_dropped_bytes、loss_intervals。gaps 仅是分段覆盖之间至少 60 秒的无记录区间，
 不证明数据丢失；dropped_blocks 为当前采集实例的计数。持久化计数为自清空以来的累计值，后台约每 5 秒保存，最多保留 1024 个时间区间摘要（first_utc_ms、last_utc_ms、blocks、bytes），不保证异常退出时未落盘计数可恢复。统计接口也返回与请求范围重叠的丢失摘要。
-capabilities 返回 software_version、api_version、endpoints、pagination、features 和限制。
+capabilities 返回 software_version、api_version、endpoints、pagination、features、parameters（各端点支持的参数数组）和限制，包括 relative_time_max_days、max_search_terms、max_keyword_utf8_bytes、max_search_context_lines、max_stats_buckets、max_reverse_spool_bytes。
 
 read/search 返回 records、returned_count、matched_count（Cursor 每页匹配数或 count_only 统计）、
 next_cursor（Cursor 模式）、next_offset、status、truncated、truncated_reason、truncated_note、
@@ -74,15 +74,15 @@ effective_start/end 是请求与已知可用时间的交集，不表示连续覆
 
 stats 返回 total_lines、incomplete_lines、raw_bytes、raw_bytes_by_bucket、bucket_count、
 lines_by_bucket、keywords（keyword、matching_lines、first_utc_ms、last_utc_ms、matches_by_bucket）、
-counting_method、requested_start/end、status、truncated、truncated_reason、known_missing_data、evicted。
-原始字节与解码行统计共用一次严格分段遍历；外围范围及丢失元数据仍非原子快照。关键词另含 first_utc_ms_by_bucket 和 last_utc_ms_by_bucket。
+counting_method、requested_start/end、effective_start/end、gap_count、status、truncated、truncated_reason、known_missing_data、evicted。
+原始字节与解码行统计共用一次严格分段遍历；可用范围、分段清单、存储修订号及持久化丢失摘要在同一存储锁下取得。活动采集实例的实时丢失计数另行读取，不保证与持久化计数处于同一时刻。关键词另含 first_utc_ms_by_bucket 和 last_utc_ms_by_bucket。
 
 ## 分页和完整性
 
-Cursor 保留服务端读取枚举器及固定分段清单，严格读取每次仅打开一个分段。破坏性存储变更在续读及响应前校验，但范围元数据与首次读取之间仍存在竞态。
+Cursor 保留服务端读取枚举器及固定分段清单，严格读取每次仅打开一个分段。范围与分段清单同时取得，读取仅使用该清单；同一毫秒内新增分段不混入已建立的快照。破坏性存储变更在续读、分段读取及响应前校验。映射启停与外部修改文件等场景不保证原子一致性。
 倒序先正向解码及合并上下文，再将选中记录写入最多 64 MiB 的自动删除临时文件，按相反顺序读取；首屏需要扫描整个请求范围，超时或超限应缩小范围。最多 4 个闲置会话，闲置 60 秒后过期，
-每次续读返回新的单次使用令牌；不得重复或并行使用同一 Cursor。服务重启或存储破坏性变更
-可能使 Cursor 失效。HTTP 409 时重新查询并核对记录 ID，不得把重启查询当成无损续读。
+每次续读返回新的单次使用令牌；不得重复或并行使用同一 Cursor。服务重启、Token 更新或存储破坏性变更
+可能使 Cursor 失效。Token 更新清理闲置 Cursor，旧 Token 的执行中查询不得重新发布 Cursor。HTTP 409 时重新查询并核对记录 ID，不得把重启查询当成无损续读。
 Offset 保留兼容，但持续写入或淘汰可能改变结果位置。
 status=partial 表示本次未完整覆盖，必须检查续读字段与缺失标志。
 truncated_reason 可包括 page_limit、response_limit、record_too_large、query_timeout、
