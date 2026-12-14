@@ -30,12 +30,15 @@ public static class ReplayQuery
     // Owned stores only open for stopped mappings, so running recovery here is
     // race-free: it re-indexes a pending file left by a crash so history stays
     // queryable even before the mapping restarts.
-    private static ReplaySegmentStore? Open(MappingRuntime mapping, out bool owned)
+    private static ReplaySegmentStore? Open(MappingRuntime mapping, out bool owned, bool readOnly = false)
     {
         var active = mapping.Capture?.ReplayStore;
         owned = active is null;
         if (active is not null) return active;
         var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
+        if (readOnly)
+            return File.Exists(Path.Combine(directory, "index.db"))
+                ? new ReplaySegmentStore(directory, recover: false, readOnly: true) : null;
         return Directory.Exists(directory) ? new ReplaySegmentStore(directory, recover: true) : null;
     }
 
@@ -54,9 +57,10 @@ public static class ReplayQuery
         return store;
     }
 
-    public static Range GetRange(MappingRuntime mapping)
+    public static Range GetRange(MappingRuntime mapping, bool readOnly = false)
     {
-        var store = OpenWithPrune(mapping, out var owned);
+        bool owned;
+        var store = readOnly ? Open(mapping, out owned, readOnly: true) : OpenWithPrune(mapping, out owned);
         if (store is null) return new(null, null, 0, false);
         try
         {
@@ -85,7 +89,7 @@ public static class ReplayQuery
         CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null)
     {
         if (end < start) yield break;
-        var store = Open(mapping, out var owned);
+        var store = Open(mapping, out var owned, readOnly: strict);
         if (store is null) yield break;
         var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
