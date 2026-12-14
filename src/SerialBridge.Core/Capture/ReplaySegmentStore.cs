@@ -294,6 +294,8 @@ public sealed class ReplaySegmentStore : IDisposable
 
     public bool HasMissingData => _index.HasMissingData;
 
+    public long Revision => _index.Revision;
+
     /// <summary>清理不属于任何现存映射的孤儿回溯目录（旧版本删除映射时
     /// 不清理所留）。仅删除目录名为 32 位十六进制映射 ID 且不在 liveIds
     /// 内的子目录，其余内容一律不碰。返回删除的目录数。</summary>
