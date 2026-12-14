@@ -142,21 +142,25 @@ public static class ReplayQuery
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,
         CancellationToken ct = default, Func<Line, bool>? filter = null)
     {
-        if (count <= 0) return [];
+        if (count <= 0 || anchor == long.MinValue) return [];
+        var range = GetRange(mapping);
+        if (range.Earliest is not long earliest || anchor <= earliest) return [];
         long span = 60_000;
-        List<Line> lines = [];
-        long previousStart = long.MinValue;
+        long end = Math.Min(anchor - 1, range.Latest!.Value);
         while (true)
         {
-            var start = anchor - span;
-            IEnumerable<Line> enumerable = Read(mapping, start, anchor - 1, ct);
-            if (filter is not null) enumerable = enumerable.Where(filter);
-            lines = enumerable.ToList();
-            if (lines.Count >= count || start == previousStart) break;   // 回扩到头仍未凑满
-            previousStart = start;
-            span = span > long.MaxValue / 4 ? long.MaxValue : span * 4;
+            ct.ThrowIfCancellationRequested();
+            long start = Math.Max(earliest, end - Math.Min(span, end - earliest));
+            var lines = new Queue<Line>(Math.Min(count, 4096));
+            foreach (var line in Read(mapping, start, end, ct))
+            {
+                if (filter is not null && !filter(line)) continue;
+                if (lines.Count == count) lines.Dequeue();
+                lines.Enqueue(line);
+            }
+            if (lines.Count >= count || start == earliest) return lines.ToArray();
+            span = Math.Min(end - earliest, span > long.MaxValue / 4 ? long.MaxValue : span * 4);
         }
-        return lines.Count <= count ? lines : lines.GetRange(lines.Count - count, count);
     }
 
     /// <summary>把 [start, end) 的原始字节量按时间均分为 bucketCount 桶统计，
@@ -171,9 +175,9 @@ public static class ReplayQuery
         try
         {
             var span = end - start;
-            store.Scan(start, end, (utc, length) =>
+            store.Scan(start, end - 1, (utc, length) =>
             {
-                var bucket = Math.Clamp((utc - start) * bucketCount / span, 0, bucketCount - 1);
+                var bucket = (int)Math.Clamp((utc - start) / (double)span * bucketCount, 0, bucketCount - 1);
                 result[bucket] += length;
             }, ct);
             return result;
