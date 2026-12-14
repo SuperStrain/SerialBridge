@@ -128,10 +128,23 @@ Shell 模式会为每条命令生成独立随机标记，在命令前后输出�
 
 ### 连接信息
 
-- 默认地址 127.0.0.1:8765；跨主机访问需在 SerialBridge 设置中主动开启局域网访问，
-  修改监听端口或范围后重启软件。旧版已保存的局域网配置保留。
-- 首次运行生成独立随机令牌，旧公开默认令牌会迁移。先从软件设置获取当前令牌，
-  使用环境变量 SERIALBRIDGE_HISTORY_TOKEN 或显式 --token；不要把令牌写入 URL、报告或日志。
+| 项目 | 默认值 | 说明 |
+|---|---|---|
+| 主机地址 | 与实时串口 TCP 服务使用的 IP 一致 | 将 serial_session.py 使用的 IP 同样传给 serial_history.py 的 `--host`；省略时访问本机 `127.0.0.1` |
+| HTTP 端口 | `8765` | 与串口 TCP 映射端口独立；修改软件设置后重启，客户端通过 `--api-port` 指定 |
+| 访问令牌 | `sb-history-token` | 脚本自动使用默认令牌，无需手动传入；每个 HTTP 请求仍使用 Authorization: Bearer 认证 |
+| 监听范围 | 所有 IPv4 网卡 | 默认开启局域网访问；关闭后仅允许本机访问，重启软件生效 |
+
+访问令牌优先级：显式 `--token` > 环境变量 `SERIALBRIDGE_HISTORY_TOKEN` > 默认令牌 `sb-history-token`。
+软件设置中重新生成令牌后立即生效，旧令牌失效；已有自定义设置保留。
+默认令牌是公开值，仅适用于可信局域网，不应直接暴露至公网。不要将自定义令牌写入 URL、报告或日志。
+
+例如串口 TCP 服务地址为 `192.168.1.100:9001`，历史日志服务默认地址为
+`http://192.168.1.100:8765`，无需额外配置令牌：
+
+```bash
+python3 serial_history.py --host 192.168.1.100 --mapping-port 9001 tail --limit 50
+```
 - 明文 HTTP 不加密流量；不可信网络必须使用加密隧道。SSH 转发的本地 HTTP 端点不加
   --https；仅 TLS 代理端点才加 --https。服务端复用全局 IP 黑名单。
 - 历史查询不占用实时串口客户端名额，但有独立的并发、时间、输出容量限制。
@@ -232,7 +245,7 @@ picocom /tmp/ttydev                             # 与真实串口体验一致
 | 用户报告按键失灵（Tab/Ctrl/Ctrl+C 无响应） | 先用脚本排除链路问题：`send_raw(b"\t")` 后 `read_available(1.5)`，若设备回发响应则链路正常，问题出在用户所用的终端工具（nc 行缓冲、screen //telnet 协议不匹配），建议改用 socat PTY + picocom；若设备无响应，再查映射状态与设备本身 |
 | Windows 侧看不到流量 | 确认 SerialBridge 主界面该映射为"运行中"且串口已连接 |
 | 历史日志接口连接被拒绝或超时 | SerialBridge 没有运行、版本不带日志回溯功能（v1.3.26 及更早）、端口不是 8765（用 `--api-port`），或防火墙没有放行。到软件“设置”页核对端口和“局域网访问”，在主界面确认已添加防火墙规则 |
-| 历史日志返回 `401 unauthorized` | 令牌不对，通常是软件里重新生成过令牌。向用户要当前令牌，用 `--token` 或环境变量 `SERIALBRIDGE_HISTORY_TOKEN` 传入 |
+| 历史日志返回 `401 unauthorized` | 默认令牌不匹配，通常是软件里重新生成过令牌或保存了自定义令牌。向用户要当前令牌，用 `--token` 或环境变量 `SERIALBRIDGE_HISTORY_TOKEN` 传入 |
 | 历史日志返回 `404 mapping_not_found` | `--mapping-port` / `--mapping-id` 没有对应到映射；先 `list` |
 | 历史日志返回为空或 `No available history` | 该时间段没有记录，或映射没有在记录（看 `range` 的 `recording`）；日志只在映射运行时录制 |
 | 历史日志返回 `429 too_many_requests` | 已有 2 个查询在执行；脚本有限退避，仍失败则缩小并发 |
