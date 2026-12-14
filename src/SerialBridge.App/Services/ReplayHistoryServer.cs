@@ -574,7 +574,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     }
 
     private async Task WriteCursorPageAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
-        string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json, CancellationToken clientToken)
+        string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json, CancellationToken clientToken, byte[] authToken)
     {
         if (q["offset"] is not (null or "0"))
         { await json(new { error = "cursor_offset_conflict" }, 400); return; }
