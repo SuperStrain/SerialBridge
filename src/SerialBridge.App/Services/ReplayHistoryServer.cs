@@ -282,6 +282,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 size_bytes = r.Bytes,
                 evicted = r.Evicted,
                 known_missing_data = r.HasMissingData,
+                storage_revision = r.Revision,
                 evicted_note = r.Evicted ? "早期日志已按存储容量淘汰" : "",
                 capacity_bytes = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
                 recording = mapping.Capture?.State == CaptureState.Recording,
@@ -417,7 +418,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             truncated = more,
             truncated_reason = reason,
             truncated_note = reason ?? "",
-            status = more ? "partial" : "complete",
+            status = more || available.HasMissingData || (available.Evicted &&
+                (available.Earliest is null || start < available.Earliest.Value)) ? "partial" : "complete",
             requested_start = start,
             requested_end = end,
             effective_start = available.Earliest.HasValue && available.Latest.HasValue &&
@@ -475,6 +477,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             if (cursor.MappingId != mapping.Config.Id || cursor.Signature != signature ||
                 (q["start"] is not null && q["start"] != cursor.Start.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
                 (q["end"] is not null && q["end"] != cursor.End.ToString(System.Globalization.CultureInfo.InvariantCulture)) ||
+                available.Revision != cursor.Available.Revision ||
                 available.Earliest != cursor.Available.Earliest ||
                 available.HasMissingData != cursor.Available.HasMissingData ||
                 available.Evicted != cursor.Available.Evicted)
