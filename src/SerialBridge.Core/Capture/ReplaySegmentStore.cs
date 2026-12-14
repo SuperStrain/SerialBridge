@@ -24,14 +24,14 @@ public sealed class ReplaySegmentStore : IDisposable
         public long FileOffset { get; init; }
     }
 
-    public ReplaySegmentStore(string directory, long segmentBytes = 4 * 1024 * 1024, bool recover = true)
+    public ReplaySegmentStore(string directory, long segmentBytes = 4 * 1024 * 1024, bool recover = true, bool readOnly = false)
     {
         if (segmentBytes < HeaderSize + 1) throw new ArgumentOutOfRangeException(nameof(segmentBytes));
         _directory = Path.Combine(directory, "segments");
-        Directory.CreateDirectory(_directory);
-        _index = new ReplaySegmentIndex(directory);
+        if (!readOnly) Directory.CreateDirectory(_directory);
+        _index = new ReplaySegmentIndex(directory, readOnly);
         _segmentBytes = segmentBytes;
-        if (recover) Recover();
+        if (recover && !readOnly) Recover();
         HasEvicted = _index.HasEvicted;
     }
 
