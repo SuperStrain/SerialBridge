@@ -157,6 +157,15 @@ public static class ReplayQuery
     {
         const int MaxLineBytes = 16384;
         using var line = new MemoryStream(MaxLineBytes + 4);
+        var decoder = encoding.GetDecoder();
+        // Keep decoder state across size-limited fragments. A multibyte
+        // sequence split by the fragment limit is completed in the next one.
+        string DecodeFragment(bool flush)
+        {
+            var chars = new char[encoding.GetMaxCharCount((int)line.Length)];
+            int count = decoder.GetChars(line.GetBuffer(), 0, (int)line.Length, chars, 0, flush);
+            return new string(chars, 0, count);
+        }
         long time = 0;
         string recordId = "";
         bool knownStart = false;
@@ -183,7 +192,7 @@ public static class ReplayQuery
                     }
                     if (value == (byte)'\n')
                     {
-                        yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length).TrimEnd('\r'))
+                        yield return new(time, DecodeFragment(true).TrimEnd('\r'))
                         {
                             RecordId = recordId,
                             Complete = knownStart && !splitLine
@@ -195,10 +204,8 @@ public static class ReplayQuery
                     }
                     if (line.Length >= MaxLineBytes)
                     {
-                        // Keep incomplete fragments bounded. Decode a fragment
-                        // with its own fallback; a split multibyte character
-                        // can be replaced, so never mark it as complete.
-                        yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length))
+                        // Keep fragments bounded without flushing pending multibyte bytes.
+                        yield return new(time, DecodeFragment(false))
                         {
                             RecordId = recordId, Complete = false
                         };
@@ -211,7 +218,7 @@ public static class ReplayQuery
                 }
             }
             if (line.Length > 0)
-                yield return new(time, encoding.GetString(line.GetBuffer(), 0, (int)line.Length))
+                yield return new(time, DecodeFragment(true))
                 { RecordId = recordId, Complete = false };
         }
     }
