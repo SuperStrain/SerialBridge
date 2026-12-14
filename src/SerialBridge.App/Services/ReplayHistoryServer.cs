@@ -82,6 +82,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     {
         lock (_cursorGate)
         {
+            // 容量判断前先回收已过期游标：定时器是 5 秒粒度，TTL 刚到期的
+            // 游标若不及时剔除，会挤占名额导致新分页查询被误标 cursor_capacity。
+            foreach (var staleKey in _cursors.Where(p => p.Value.Expires <= DateTimeOffset.UtcNow)
+                .Select(p => p.Key).ToArray())
+            {
+                var stale = _cursors[staleKey];
+                _cursors.Remove(staleKey);
+                stale.Dispose();
+            }
             if (_stop.IsCancellationRequested || _cursors.Count >= MaxCursors ||
                 !ReferenceEquals(cursor.AuthToken, Volatile.Read(ref _token))) return null;
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
@@ -133,11 +142,32 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
     public void Start()
     {
-        _listener = new TcpListener(_remote ? IPAddress.Any : IPAddress.Loopback, _port);
-        _listener.Start();
-        if (_remote)
-            LogX.Info("历史日志 API 已开启局域网访问（必须携带令牌认证）；默认令牌为公开值，仅建议在可信局域网使用。HTTP 不提供加密，不建议直接暴露至公网。");
-        _worker = Task.Run(AcceptLoopAsync);
+        // 端口被占时有限重试（异步，不阻塞启动）：覆盖强杀后旧监听句柄短暂
+        // 存活的竞态。监听套接字保持默认独占语义——两个实例不会共享端口。
+        _worker = Task.Run(async () =>
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    _listener = new TcpListener(_remote ? IPAddress.Any : IPAddress.Loopback, _port);
+                    _listener.Start();
+                    break;
+                }
+                catch (SocketException ex) when (attempt < 9 &&
+                    ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AddressNotAvailable)
+                {
+                    _listener = null;
+                    if (attempt == 0)
+                        LogX.Warn($"历史日志服务端口 {_port} 暂被占用，重试绑定中（最多约 5 秒）…");
+                    await Task.Delay(500);
+                    if (_stop.IsCancellationRequested) return;   // 停止期间不再重试
+                }
+            }
+            if (_remote)
+                LogX.Info("历史日志 API 已开启局域网访问（必须携带令牌认证）；原始 TCP 透传不提供加密，跨公网请使用加密隧道。");
+            await AcceptLoopAsync();
+        });
         _cursorTimer = new Timer(_ => ExpireCursors(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
 
@@ -841,37 +871,55 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 long time = 0;
                 if (id is null && !long.TryParse(q["utc_ms"], out time))
                 { await json(new { error = "anchor_required" }, 400); return; }
-                int before = Limit("before_lines", 20), after = Limit("after_lines", 20);
-                // Without preceding context, the time index can skip earlier segments.
-                // ID-based lookup retains the full decoding path for cross-block lines.
-                var preceding = new Queue<ReplayQuery.Line>();
+                int before = Limit("before_lines", 20), afterLimit = Limit("after_lines", 20);
+                // 时间锚点不必从最早正扫全库：在锚点前的有限窗口内找 before 行，
+                // 不足时按 4 倍回扩（分段清单可跳过空档），直至覆盖到最早。
+                // ID 定位仍从最早扫描（保留跨块行的完整解码路径）。
                 if (available.Earliest is long start && available.Latest is long end)
                 {
-                    long scanStart = id is null && before == 0 && mapping.Config.DataLog.Format == SerialBridge.Core.Models.DataLogFormat.Hex
-                        ? Math.Max(start, time) : start;
-                    foreach (var line in ReplayQuery.Read(mapping, scanStart, end, ct, strict: true, snapshot: available.Snapshot))
+                    long lookback = 60_000;
+                    while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        if (!found)
+                        rows.Clear();
+                        found = false;
+                        var preceding = new Queue<ReplayQuery.Line>();
+                        long scanStart = start;
+                        if (id is null)
                         {
-                            if (id is not null ? line.RecordId == id : line.UtcMs >= time)
+                            scanStart = Math.Max(start, time - lookback);
+                            if (before == 0 && mapping.Config.DataLog.Format == SerialBridge.Core.Models.DataLogFormat.Hex)
+                                scanStart = Math.Max(scanStart, time);
+                        }
+                        int after = afterLimit;
+                        foreach (var line in ReplayQuery.Read(mapping, scanStart, end, ct, strict: true, snapshot: available.Snapshot))
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (!found)
                             {
-                                found = true;
-                                rows.AddRange(preceding);
+                                if (id is not null ? line.RecordId == id : line.UtcMs >= time)
+                                {
+                                    found = true;
+                                    rows.AddRange(preceding);
+                                    rows.Add(line);
+                                    if (after == 0) break;
+                                }
+                                else if (before > 0)
+                                {
+                                    if (preceding.Count == before) preceding.Dequeue();
+                                    preceding.Enqueue(line);
+                                }
+                            }
+                            else
+                            {
                                 rows.Add(line);
-                                if (after == 0) break;
-                            }
-                            else if (before > 0)
-                            {
-                                if (preceding.Count == before) preceding.Dequeue();
-                                preceding.Enqueue(line);
+                                if (--after == 0) break;
                             }
                         }
-                        else
-                        {
-                            rows.Add(line);
-                            if (--after == 0) break;
-                        }
+                        // 命中且前置行凑满（或已扫到最早/ID 定位）即完成；否则回扩重试
+                        if (found && (id is not null || preceding.Count >= before || scanStart <= start)) break;
+                        if (scanStart <= start) break;
+                        lookback = lookback > (time - start) / 4 ? time - start + 1 : lookback * 4;
                     }
                 }
                 if (!found) { await json(new { error = "record_not_found" }, 404); return; }
