@@ -28,13 +28,11 @@ public sealed class GeneralSettings
     public int ReplayApiPort { get; set; } = 8765;
     public string ReplayApiToken { get; set; } = "";
 
-    /// <summary>History API 的默认访问令牌：serial-tcp-uart Skill 与应用保持同一默认值，
-    /// 未在设置页重新生成时即生效。泄露或需要轮换时请使用“重新生成”（随机令牌）。</summary>
+    /// <summary>旧版公开令牌，仅用于识别并迁移不安全的配置。</summary>
     public const string DefaultReplayApiToken = "sb-history-token";
 
-    /// <summary>历史日志 API 局域网访问：默认开启（监听所有网卡），仍必须携带令牌认证；
-    /// 关闭后仅本机回环可访问。</summary>
-    public bool ReplayApiRemote { get; set; } = true;
+    /// <summary>局域网访问须主动开启；默认仅监听本机回环。</summary>
+    public bool ReplayApiRemote { get; set; }
 
 }
 
