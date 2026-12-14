@@ -586,7 +586,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = SelectContext(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token), match, before, after).GetEnumerator()
+                Reader = SelectContext(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true), match, before, after).GetEnumerator()
             };
         }
 
@@ -772,18 +772,21 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         var last = new long?[terms.Length];
         var density = new long[bucketCount];
         var hits = terms.Select(_ => new long[bucketCount]).ToArray();
-        long[]? raw = null;
+        var raw = new long[bucketCount];
+        var bucketFirst = terms.Select(_ => new long?[bucketCount]).ToArray();
+        var bucketLast = terms.Select(_ => new long?[bucketCount]).ToArray();
+        int Bucket(long utc) => (int)Math.Clamp((utc - start) / (double)(end - start + 1) * bucketCount, 0, bucketCount - 1);
         long total = 0, incomplete = 0;
         string? reason = null;
         var comparison = q["case"] is "1" or "true" ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         try
         {
-            // CountBytes uses an exclusive upper boundary.
-            raw = ReplayQuery.CountBytes(mapping, start, end + 1, bucketCount, ct);
-            foreach (var line in ReplayQuery.Read(mapping, start, end, ct))
+            // Raw and decoded counters observe exactly the same segment traversal.
+            foreach (var line in ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), ct,
+                (utc, length) => raw[Bucket(utc)] += length, strict: true))
             {
                 ct.ThrowIfCancellationRequested();
-                int bucket = (int)Math.Clamp((line.UtcMs - start) / (double)(end - start + 1) * bucketCount, 0, bucketCount - 1);
+                int bucket = Bucket(line.UtcMs);
                 if (!line.Complete) { incomplete++; continue; }
                 total++;
                 density[bucket]++;
@@ -792,12 +795,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                     if (!line.Text.Contains(terms[i], comparison)) continue;
                     counts[i]++;
                     hits[i][bucket]++;
+                    bucketFirst[i][bucket] = bucketFirst[i][bucket] is long bf ? Math.Min(bf, line.UtcMs) : line.UtcMs;
+                    bucketLast[i][bucket] = bucketLast[i][bucket] is long bl ? Math.Max(bl, line.UtcMs) : line.UtcMs;
                     first[i] = first[i] is long a ? Math.Min(a, line.UtcMs) : line.UtcMs;
                     last[i] = last[i] is long b ? Math.Max(b, line.UtcMs) : line.UtcMs;
                 }
             }
         }
         catch (OperationCanceledException) { reason = "query_timeout"; }
+        catch (IOException) { reason = "data_read_error"; }
         bool complete = reason == null && !available.HasMissingData &&
             !(available.Evicted && (available.Earliest is null || start < available.Earliest.Value));
         await json(new
@@ -807,12 +813,13 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             known_missing_data = available.HasMissingData, evicted = available.Evicted,
             requested_start = start, requested_end = end,
             total_lines = total, incomplete_lines = incomplete,
-            raw_bytes = raw?.Sum(), raw_bytes_by_bucket = raw,
+            raw_bytes = raw.Sum(), raw_bytes_by_bucket = raw,
             bucket_count = bucketCount, lines_by_bucket = density,
             keywords = terms.Select((term, i) => new
             {
                 keyword = term, matching_lines = counts[i], first_utc_ms = first[i],
-                last_utc_ms = last[i], matches_by_bucket = hits[i]
+                last_utc_ms = last[i], matches_by_bucket = hits[i],
+                first_utc_ms_by_bucket = bucketFirst[i], last_utc_ms_by_bucket = bucketLast[i]
             }),
             persisted_dropped_blocks = available.DroppedBlocks,
             persisted_dropped_bytes = available.DroppedBytes,
