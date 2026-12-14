@@ -75,11 +75,9 @@ public static class AppServices
         {
             if (ConfigStore.LoadFailed)
                 throw new InvalidOperationException("配置加载失败，历史日志服务未启动。");
-            if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken) ||
-                Settings.General.ReplayApiToken == GeneralSettings.DefaultReplayApiToken)
+            if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken))
             {
-                Settings.General.ReplayApiToken = Convert.ToHexString(
-                    System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                Settings.General.ReplayApiToken = GeneralSettings.DefaultReplayApiToken;
                 // 此时映射尚未恢复，直接保存已加载的配置，避免覆盖映射列表。
                 ConfigStore.Save(Settings);
             }
