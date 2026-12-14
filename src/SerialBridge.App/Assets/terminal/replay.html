@@ -273,11 +273,14 @@
   let edgePostPending = false;
   // 视口接近底部 = 用户想看最新：宿主据此连续补齐到数据末尾；滚离即取消
   let bottomIntent = false;
+  // 视口贴顶 = 用户想看最早：宿主据此连续向前补齐到有效历史起点；滚离即取消
+  let topIntent = false;
   function isNearBottom() {
     if (!viewport) return false;
     return viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 80;
   }
   window.bottomIntent = function () { return bottomIntent; };
+  window.topIntent = function () { return topIntent; };
   const checkEdges = () => {
     if (loading || edgePostPending || !viewport) return;
     if (viewport.scrollTop <= 0) {
@@ -290,6 +293,7 @@
   };
   viewport?.addEventListener('scroll', () => {
     bottomIntent = isNearBottom();
+    topIntent = viewport.scrollTop <= 0;
     scheduleScrollStateUpdate();
     postViewportTime(false);
     if (!edgePostPending) checkEdges();

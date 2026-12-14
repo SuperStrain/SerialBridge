@@ -17,6 +17,8 @@ namespace SerialBridge.App.Views;
 /// （设备原始字节含 ANSI 颜色直接进 xterm），滚动条、查找栏（Ctrl+F、
 /// Enter/Shift+Enter、Esc）、字体、换行、配色因此逐像素一致。
 /// 打开时定位到最早的有效日志；滚动到上下边缘自动加载前/后内容；
+/// 已加载内容达上限后继续向底/顶滚动以滑窗方式淘汰另一端已加载行，
+/// 保证无论日志积累多久都能滚到最新、也能翻回最早；
 /// 日志无时间限制，仅按存储容量淘汰最旧数据（状态栏有淘汰提示）。
 /// 视图只随手动滚动移动，绝不自动滚动。
 /// </summary>
@@ -39,6 +41,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // 已加载的历史窗口（原始文本；时间戳在发送时按开关拼接）
     private readonly List<ReplayQuery.Line> _history = [];
+    private int _consumedLines;                        // 自枚举起点到已加载窗口末尾的绝对行数（滑窗裁剪不回退）
     private bool _hasMoreOlder, _hasMoreNewer;
     private bool _loadingChunk;
     private bool _webViewReady;
@@ -188,6 +191,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 if (_history.Count > 0 || _first > 0)
                 {
                     _history.Clear();
+                    _consumedLines = 0;
                     _first = _last = 0;
                     await SendSetHistoryAsync([], "top");
                 }
@@ -201,6 +205,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             // 底部时即可追上），仍然不自动滚动
             if (!_hasMoreNewer && _history.Count > 0 && _history[^1].UtcMs < _last)
                 _hasMoreNewer = true;
+            // 滑窗可能已把窗口头部推进到最早记录之后：保持“向上翻页”可用，
+            // 被淘汰的行靠 ReadLastLines 重新加载（窗口头就是最早行时不可再向前）
+            if (_history.Count > 0) _hasMoreOlder = _history[0].UtcMs > _first;
             _evicted = range.Evicted;
             StorageText.Text = $"已用 {MappingViewModel.FormatBytes(range.Bytes)} / 上限 {_mapping.Config.DataLog.MaxStorageMB} MB";
             if (DateTime.UtcNow >= _nextGapsRefresh)
@@ -259,8 +266,11 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
               GapsNote() +
               (_evicted ? "（早期日志已按容量淘汰）" : "")
             : "";
+        // 常驻显示（不被定时刷新覆盖）：达上限后窗口双向滑窗，两端内容会交替滑出加载区
+        var cap = _history.Count >= MaxHistoryLines
+            ? $"已加载达 {MaxHistoryLines:N0} 行上限（上下续滚自动滑窗，全文可导出）" : "";
         StatusText.Text = string.Join("   ",
-            new[] { state, position, range }.Where(p => p.Length > 0));
+            new[] { state, position, range, cap }.Where(p => p.Length > 0));
         StatusText.ToolTip = StatusText.Text;   // 过长被省略号截断时可悬停看全文
     }
 
@@ -307,48 +317,45 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (chunk.Count == 0) return;
             _history.AddRange(chunk);
             _hasMoreOlder = false;   // 从最早开始加载
-            _hasMoreNewer = _history.Count >= InitialChunkLines;
+            _consumedLines = chunk.Count;
+            _hasMoreNewer = _consumedLines >= InitialChunkLines;
             await SendSetHistoryAsync(_history, "top");
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
         finally { _loadingChunk = false; }
     }
 
+    // 用户滚动到最顶部 = 想看最早：连续向前补齐分片直到有效历史起点（用户滚离
+    // 顶部立即停止）。已加载行数达上限时淘汰最新的已加载行腾位置（与触底方向
+    // 对称的双向滑窗）；_consumedLines 随尾部裁剪同步回退，之后向下翻页会重新
+    // 服务被淘汰的行，不会跳过或重复。
     private async Task LoadOlderAsync()
     {
         if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
         _loadingChunk = true;
         try
         {
-            if (_hasMoreOlder)
+            while (_hasMoreOlder && await TopIntentAsync())
             {
-                var remaining = MaxHistoryLines - _history.Count;
-                if (remaining <= 0)
+                if (_history.Count >= MaxHistoryLines)
                 {
-                    StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行），可缩小时间范围后导出查看";
-                    return;
+                    var trim = Math.Min(ChunkLines, _history.Count);
+                    _history.RemoveRange(_history.Count - trim, trim);
+                    _consumedLines -= trim;
+                    _hasMoreNewer = true;
                 }
-                var take = Math.Min(ChunkLines, remaining);
+                var take = Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
                 var older = await Task.Run(() =>
                     ReplayQuery.ReadLastLines(_mapping, _history[0].UtcMs, take));
                 if (older.Count == 0)
                 {
                     _hasMoreOlder = false;
+                    break;
                 }
-                else
-                {
-                    var added = older.Count;
-                    _history.InsertRange(0, older);
-                    if (_history.Count > MaxHistoryLines)
-                    {
-                        // 超上限时丢最旧的已加载行（较少发生：仅当加载区起点本不在最早）
-                        var drop = _history.Count - MaxHistoryLines;
-                        _history.RemoveRange(0, drop);
-                        added = Math.Max(0, added - drop);
-                    }
-                    // 前插后整体重设，并把视口恢复到原先的首行（现在位于第 added 行）
-                    await SendSetHistoryAsync(_history, added);
-                }
+                _history.InsertRange(0, older);
+                // 前插后整体重设并贴顶：这是完成"拖到顶部"的手动意图（与触底对称），
+                // 视口落在补齐后真正最早的内容上，级联得以继续
+                await SendSetHistoryAsync(_history, "top");
             }
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
@@ -362,6 +369,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     // 用户滚动到最底部 = 想看最新：连续补齐后续分片直到数据末尾（用户滚离
     // 底部立即停止，绝不移动用户已定位的视口）；补齐完成后视口仍贴底才跳到
     // 真正的底部——这是完成"拖到底部"的手动意图，不是自动跟随。
+    // 已加载行数达上限时不再停止，而是淘汰最旧的已加载行腾位置（滑窗），
+    // 保证无论日志积累多久都能滚到最新；被淘汰的行往上翻时会重新加载。
     private async Task LoadNewerAsync()
     {
         if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
@@ -371,21 +380,25 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             var cascaded = false;
             while (_hasMoreNewer && await BottomIntentAsync())
             {
-                var remaining = MaxHistoryLines - _history.Count;
-                if (remaining <= 0)
+                if (_history.Count >= MaxHistoryLines)
                 {
-                    StatusText.Text = $"已达单次加载上限（{MaxHistoryLines:N0} 行）";
-                    return;
+                    // 滑窗重置页面：视口本就贴底，淘汰顶部行不影响定位。
+                    // 续读用 _consumedLines 绝对游标（Skip 行数），不受裁剪影响，
+                    // 否则裁掉最旧行后会把已读过的行再读一遍。
+                    _history.RemoveRange(0, Math.Min(ChunkLines, _history.Count));
+                    _hasMoreOlder = true;   // 顶部行被淘汰：向上翻页（ReadLastLines）重新加载
+                    await SendSetHistoryAsync(_history, "bottom");
                 }
-                var take = Math.Min(ChunkLines, remaining);
+                var take = Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
                 var newer = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
-                    .Skip(_history.Count).Take(take).ToList());
+                    .Skip(_consumedLines).Take(take).ToList());
                 if (newer.Count == 0)
                 {
                     _hasMoreNewer = false;
                     break;
                 }
                 _history.AddRange(newer);
+                _consumedLines += newer.Count;
                 await SendAppendAsync(newer);
                 cascaded = true;
             }
@@ -408,6 +421,13 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (!_webViewReady) return false;
         try { return (await Web.ExecuteScriptAsync("window.bottomIntent()")).Trim() == "true"; }
+        catch { return false; }
+    }
+
+    private async Task<bool> TopIntentAsync()
+    {
+        if (!_webViewReady) return false;
+        try { return (await Web.ExecuteScriptAsync("window.topIntent()")).Trim() == "true"; }
         catch { return false; }
     }
 
@@ -507,6 +527,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             });
             // 立即清空视图与状态（不等 2 秒刷新）
             _history.Clear();
+            _consumedLines = 0;
             _hasMoreOlder = _hasMoreNewer = false;
             _viewportUtcMs = null;
             _gaps = [];
