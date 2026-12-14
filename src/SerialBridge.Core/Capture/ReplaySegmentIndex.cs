@@ -7,15 +7,17 @@ namespace SerialBridge.Core.Capture;
 public sealed class ReplaySegmentIndex
 {
     private readonly string _connectionString;
-    public ReplaySegmentIndex(string directory)
+    public ReplaySegmentIndex(string directory, bool readOnly = false)
     {
-        Directory.CreateDirectory(directory);
+        if (!readOnly) Directory.CreateDirectory(directory);
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = Path.Combine(directory, "index.db"),
             Pooling = false,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
             DefaultTimeout = 5
         }.ToString();
+        if (readOnly) return;
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
