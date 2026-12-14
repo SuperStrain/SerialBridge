@@ -14,6 +14,7 @@ public static class ReplayQuery
     public sealed record Range(long? Earliest, long? Latest, long Bytes, bool Evicted)
     {
         public bool HasMissingData { get; init; }
+        public long Revision { get; init; }
     }
     public sealed record Line(long UtcMs, string Text)
     {
@@ -57,9 +58,9 @@ public static class ReplayQuery
         try
         {
             var segments = store.GetSegments(long.MinValue, long.MaxValue);
-            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted) { HasMissingData = store.HasMissingData };
+            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted) { HasMissingData = store.HasMissingData, Revision = store.Revision };
             return new(segments.Min(s => s.FirstUtcMs), segments.Max(s => s.LastUtcMs),
-                segments.Sum(s => s.SizeBytes), store.HasEvicted) { HasMissingData = store.HasMissingData };
+                segments.Sum(s => s.SizeBytes), store.HasEvicted) { HasMissingData = store.HasMissingData, Revision = store.Revision };
         }
         finally { if (owned) store.Dispose(); }
     }
