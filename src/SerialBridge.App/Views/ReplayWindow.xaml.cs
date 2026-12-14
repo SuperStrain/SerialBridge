@@ -41,7 +41,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // 已加载的历史窗口（原始文本；时间戳在发送时按开关拼接）
     private readonly List<ReplayQuery.Line> _history = [];
-    private int _consumedLines;                        // 自枚举起点到已加载窗口末尾的绝对行数（滑窗裁剪不回退）
+    // 记录位置锚点（RecordId = 分段:字节偏移:字符位，同一字节内容下稳定）：
+    // 尾部锚点用于向下续读（F1：容量淘汰使锚点失效时重新定位，不再用绝对行数 Skip）；
+    // 头部锚点用于向上翻页（F3：同毫秒内的行按记录位置分页，不按毫秒整批跳过）。
+    private string? _tailId;
+    private long _tailMs;
+    private string? _headId;
+    private long _headMs;
+    private bool _tailPending;                         // 窗口末行是仍在增长的未完成尾行（F2）
     private bool _hasMoreOlder, _hasMoreNewer;
     private bool _loadingChunk;
     private bool _webViewReady;
@@ -191,7 +198,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 if (_history.Count > 0 || _first > 0)
                 {
                     _history.Clear();
-                    _consumedLines = 0;
+                    _tailId = _headId = null;
+                    _tailPending = false;
                     _first = _last = 0;
                     await SendSetHistoryAsync([], "top");
                 }
@@ -200,7 +208,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 return;
             }
             _last = range.Latest.Value;
-            if (_first == 0 || range.Earliest.Value < _first) _first = range.Earliest.Value;
+            // 权威值直接采用：容量淘汰会使有效起点前移（GUI 滑窗裁剪与此区分——
+            // 前者只影响已加载窗口，后者改变底层有效历史范围，状态栏分别提示）。
+            _first = range.Earliest.Value;
             // 已到过数据末尾后又来了新日志：重新允许贴底补齐（下一次滚动到
             // 底部时即可追上），仍然不自动滚动
             if (!_hasMoreNewer && _history.Count > 0 && _history[^1].UtcMs < _last)
@@ -231,6 +241,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             if (range.Earliest is null || range.Latest is null)
             {
                 _history.Clear();
+                _tailId = _headId = null;
+                _tailPending = false;
                 _first = _last = 0;
                 StatusText.Text = "暂无历史日志（未启用记录或尚无数据）";
                 StorageText.Text = "";
@@ -312,13 +324,18 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         _loadingChunk = true;
         try
         {
-            var chunk = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
-                .Take(InitialChunkLines).ToList());
-            if (chunk.Count == 0) return;
-            _history.AddRange(chunk);
-            _hasMoreOlder = false;   // 从最早开始加载
-            _consumedLines = chunk.Count;
-            _hasMoreNewer = _consumedLines >= InitialChunkLines;
+            // 首次加载：从有效历史起点读取（锚点为空），初始块即记录位置锚点的来源
+            var res = await Task.Run(() =>
+                ReplayQuery.ReadLinesAfter(_mapping, null, 0, _last, InitialChunkLines));
+            if (res.Lines.Count == 0) return;
+            _history.AddRange(res.Lines);
+            _hasMoreOlder = !res.Exhausted;   // 起点即最早行（或锚点被淘汰重定位）
+            _headId = _history[0].RecordId;
+            _headMs = _history[0].UtcMs;
+            _tailId = _history[^1].RecordId;
+            _tailMs = _history[^1].UtcMs;
+            _tailPending = res.Exhausted && !_history[^1].Complete;
+            _hasMoreNewer = !res.Exhausted;
             await SendSetHistoryAsync(_history, "top");
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
@@ -327,8 +344,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     // 用户滚动到最顶部 = 想看最早：连续向前补齐分片直到有效历史起点（用户滚离
     // 顶部立即停止）。已加载行数达上限时淘汰最新的已加载行腾位置（与触底方向
-    // 对称的双向滑窗）；_consumedLines 随尾部裁剪同步回退，之后向下翻页会重新
-    // 服务被淘汰的行，不会跳过或重复。
+    // 对称的双向滑窗）。头部锚点随窗口首行更新：锚点所在分段被容量淘汰时，
+    // 向上翻页自动重新定位到有效历史起点，不会返回错误空页。
     private async Task LoadOlderAsync()
     {
         if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
@@ -341,18 +358,45 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 {
                     var trim = Math.Min(ChunkLines, _history.Count);
                     _history.RemoveRange(_history.Count - trim, trim);
-                    _consumedLines -= trim;
                     _hasMoreNewer = true;
                 }
                 var take = Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
-                var older = await Task.Run(() =>
-                    ReplayQuery.ReadLastLines(_mapping, _history[0].UtcMs, take));
-                if (older.Count == 0)
+                // 记录位置锚点翻页：同毫秒内位于窗口首行之前的日志也能取到（F3）
+                var res = await Task.Run(() =>
+                    ReplayQuery.ReadLinesBefore(_mapping, _headId, _headMs, take));
+                if (!res.AnchorFound)
                 {
+                    // 锚点所在分段已被容量淘汰：把窗口头部裁剪到有效历史起点
+                    //（这些行底层已不存在），状态提示更新，不再返回空页。
+                    var trim = 0;
+                    while (trim < _history.Count && _history[trim].UtcMs < _first) trim++;
+                    if (trim > 0)
+                    {
+                        _history.RemoveRange(0, trim);
+                        await SendSetHistoryAsync(_history, "top");
+                    }
+                    if (_history.Count > 0)
+                    {
+                        _headId = _history[0].RecordId;
+                        _headMs = _history[0].UtcMs;
+                    }
+                    UpdateCaptureStatus();
                     _hasMoreOlder = false;
                     break;
                 }
-                _history.InsertRange(0, older);
+                if (res.Lines.Count == 0)
+                {
+                    _hasMoreOlder = false;   // 已到有效历史起点
+                    break;
+                }
+                _history.InsertRange(0, res.Lines);
+                _headId = _history[0].RecordId;
+                _headMs = _history[0].UtcMs;
+                // 尾部滑窗裁剪后尾部锚点同步回退（尾部行不再位于锚点之后）
+                _tailId = _history[^1].RecordId;
+                _tailMs = _history[^1].UtcMs;
+                _tailPending = false;
+                if (res.Exhausted) _hasMoreOlder = false;   // 已到有效历史起点
                 // 前插后整体重设并贴顶：这是完成"拖到顶部"的手动意图（与触底对称），
                 // 视口落在补齐后真正最早的内容上，级联得以继续
                 await SendSetHistoryAsync(_history, "top");
@@ -373,7 +417,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     // 保证无论日志积累多久都能滚到最新；被淘汰的行往上翻时会重新加载。
     private async Task LoadNewerAsync()
     {
-        if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
+        if (!_webViewReady || _loadingChunk) return;
+        if (_history.Count == 0 && _tailId is null) return;
         _loadingChunk = true;
         try
         {
@@ -382,25 +427,54 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             {
                 if (_history.Count >= MaxHistoryLines)
                 {
-                    // 滑窗重置页面：视口本就贴底，淘汰顶部行不影响定位。
-                    // 续读用 _consumedLines 绝对游标（Skip 行数），不受裁剪影响，
-                    // 否则裁掉最旧行后会把已读过的行再读一遍。
+                    // GUI 滑窗裁剪（与底层容量淘汰是两回事）：淘汰最旧的已加载行。
+                    // 尾部锚点仍在存储中，向下续读不受影响；头部锚点由 LoadOlder 处理。
                     _history.RemoveRange(0, Math.Min(ChunkLines, _history.Count));
-                    _hasMoreOlder = true;   // 顶部行被淘汰：向上翻页（ReadLastLines）重新加载
+                    _hasMoreOlder = true;   // 顶部行被滑出：向上翻页重新加载
                     await SendSetHistoryAsync(_history, "bottom");
                 }
                 var take = Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
-                var newer = await Task.Run(() => ReplayQuery.Read(_mapping, _first, _last)
-                    .Skip(_consumedLines).Take(take).ToList());
-                if (newer.Count == 0)
+                // 记录位置锚点续读：容量淘汰使锚点失效时重新定位（F1）；
+                // 首行与已显示尾行同 id 时为该未完成行的重组内容（F2）。
+                var res = await Task.Run(() =>
+                    ReplayQuery.ReadLinesAfter(_mapping, _tailId, _tailMs, _last, take));
+                var newer = res.Lines;
+                if (!res.AnchorFound)
+                {
+                    // 锚点被淘汰：刷新有效历史范围与淘汰状态提示（窗口已显示的
+                    // 旧行是真实历史，保留展示；新定位的行按追加合并）
+                    _hasMoreOlder = true;
+                    await RefreshRangeAsync();
+                }
+                // F2：先到的无换行尾行已在窗口末尾，首行同 RecordId 的结果是其
+                // 重组内容（时间保持首字节时间），原位替换而不是追加。
+                bool replaceTail = _tailPending && newer.Count > 0 &&
+                    _history.Count > 0 && newer[0].RecordId == _tailId;
+                var appended = newer;
+                if (replaceTail)
+                {
+                    _history.RemoveAt(_history.Count - 1);
+                    _history.Add(newer[0]);
+                    await SendReplaceTailAsync(newer[0]);
+                    appended = newer.Skip(1).ToList();
+                }
+                if (appended.Count > 0)
+                {
+                    _history.AddRange(appended);
+                    await SendAppendAsync(appended);
+                }
+                if (_history.Count > 0)
+                {
+                    _tailId = _history[^1].RecordId;
+                    _tailMs = _history[^1].UtcMs;
+                    _tailPending = res.Exhausted && !_history[^1].Complete;
+                }
+                cascaded = cascaded || newer.Count > 0;
+                if (res.Exhausted)
                 {
                     _hasMoreNewer = false;
-                    break;
+                    if (newer.Count == 0) break;
                 }
-                _history.AddRange(newer);
-                _consumedLines += newer.Count;
-                await SendAppendAsync(newer);
-                cascaded = true;
             }
             if (cascaded && !await BottomIntentAsync())
                 return;   // 用户中途滚走了：保持其定位，不移动视口
@@ -446,6 +520,14 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var b64 = ToBase64(SerializeLines(lines));
         var times = System.Text.Json.JsonSerializer.Serialize(lines.Select(l => l.UtcMs));
         await Web.ExecuteScriptAsync($"window.appendB64('{b64}', {times})");
+    }
+
+    // 原位重写最后一行（未完成尾行的后续重组，F2）：内容不带换行符。
+    private async Task SendReplaceTailAsync(ReplayQuery.Line line)
+    {
+        var b64 = ToBase64(ReplayQuery.Format(line, StampCheck.IsChecked == true));
+        var times = System.Text.Json.JsonSerializer.Serialize(new[] { line.UtcMs });
+        await Web.ExecuteScriptAsync($"window.replaceLastB64('{b64}', {times})");
     }
 
     // 宿主→页面消息必须用 PostWebMessageAsJson；ExecuteScriptAsync 里的
@@ -527,7 +609,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             });
             // 立即清空视图与状态（不等 2 秒刷新）
             _history.Clear();
-            _consumedLines = 0;
+            _tailId = _headId = null;
+            _tailPending = false;
             _hasMoreOlder = _hasMoreNewer = false;
             _viewportUtcMs = null;
             _gaps = [];

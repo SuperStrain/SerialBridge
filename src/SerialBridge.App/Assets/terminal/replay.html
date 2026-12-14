@@ -414,6 +414,21 @@
     });
   };
 
+  // 原位重写最后一行（未完成尾行的后续内容重组）：宿主在行增长但尚未出现
+  // 新完整行时调用。 回到行首、[2K 清行、写新内容、[J 清掉旧内容
+  // 换行残留。宿主保证内容不含换行。
+  window.replaceLastB64 = function (b64, utcMs) {
+    if (Array.isArray(utcMs) && utcMs.length) {
+      if (lineTimes.length) lineTimes[lineTimes.length - 1] = utcMs[0];
+      else lineTimes = [utcMs[0]];
+    }
+    const text = decodeB64(b64);
+    term.write('[2K' + text + '[J', () => {
+      refreshFind(false);
+      postViewportTime(true);
+    });
+  };
+
   // 状态栏“当前定位”：把视口首行换算成逻辑行号，再查宿主发来的时间表
   // 上报（节流；换行折叠的续行向上归并到逻辑行首）。
   let lastViewportPost = 0;

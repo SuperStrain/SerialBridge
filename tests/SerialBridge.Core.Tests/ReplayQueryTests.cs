@@ -282,4 +282,148 @@ public sealed class ReplayQueryTests : IDisposable
         await using var same = Runtime(d => d.Directory = other.Config.DataLog.Directory + Path.DirectorySeparatorChar);
         Assert.Equal(id3, ReplayQuery.StorageIdentity(same));
     }
+
+    [Fact]
+    public async Task ReadLinesAfter_ContinuesFromRecordAnchor_WithSameMillisecondRows()
+    {
+        // 同一毫秒内多条日志：锚点之后的续读从锚点行后开始，不重复、不遗漏
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, "a1\na2\na3\n"u8.ToArray());
+            store.Append(Base + 1000, 0, "b1\nb2\n"u8.ToArray());
+            store.Append(Base + 2000, 0, "c1\n"u8.ToArray());
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var page1 = ReplayQuery.ReadLinesAfter(runtime, null, 0, long.MaxValue, 3);
+        Assert.True(page1.AnchorFound);
+        Assert.False(page1.PendingTail);
+        Assert.Equal(3, page1.Lines.Count);
+        Assert.False(page1.Exhausted);
+
+        // 以 page1 末行（a3）为锚点续读：同毫秒的 b1/b2 必须紧随其后
+        var anchor = page1.Lines[^1];
+        var page2 = ReplayQuery.ReadLinesAfter(runtime, anchor.RecordId, anchor.UtcMs, long.MaxValue, 10);
+        Assert.True(page2.AnchorFound);
+        Assert.True(page2.Exhausted);
+        Assert.Equal(["b1", "b2", "c1"], page2.Lines.Select(l => l.Text));
+
+        // 消耗完全部数据后再次续读：无新行、已耗尽
+        var last = page2.Lines[^1];
+        var page3 = ReplayQuery.ReadLinesAfter(runtime, last.RecordId, last.UtcMs, long.MaxValue, 10);
+        Assert.Empty(page3.Lines);
+        Assert.True(page3.Exhausted);
+    }
+
+    [Fact]
+    public async Task ReadLinesAfter_PendingTail_IsReassembledWithSameRecordId()
+    {
+        // F2：先收到 "abc"（无换行），再收到 "def\nsecond\n"；
+        // 续读首行与已显示尾行同 RecordId，内容为重组后的 "abcdef"。
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, "abc"u8.ToArray());
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var page1 = ReplayQuery.ReadLinesAfter(runtime, null, 0, long.MaxValue, 10);
+        Assert.Single(page1.Lines);
+        Assert.Equal("abc", page1.Lines[0].Text);
+        Assert.False(page1.Lines[0].Complete);
+        Assert.True(page1.PendingTail);                       // 枚举耗尽且末行未完成
+
+        using (var store2 = Seed())
+        {
+            store2.Append(Base + 1500, 0, "def\nsecond\n"u8.ToArray());
+            store2.Dispose();
+        }
+        var anchor = page1.Lines[0];
+        // 宿主传入已显示尾行的长度与未完成状态：核心据此识别“增长的重组行”
+        var page2 = ReplayQuery.ReadLinesAfter(runtime, anchor.RecordId, anchor.UtcMs,
+            long.MaxValue, 10, anchor.Text.Length, anchorIncomplete: true);
+        Assert.True(page2.AnchorFound);
+        Assert.Equal(2, page2.Lines.Count);
+        Assert.Equal(anchor.RecordId, page2.Lines[0].RecordId);   // 同一记录位置
+        Assert.Equal("abcdef", page2.Lines[0].Text);              // 重组后内容
+        Assert.True(page2.Lines[0].Complete);
+        Assert.Equal("second", page2.Lines[1].Text);
+        Assert.False(page2.PendingTail);                          // 尾行已完整
+    }
+
+    [Fact]
+    public async Task ReadLinesBefore_WithRecordAnchor_IncludesSameMillisecondRows()
+    {
+        // F3：窗口首行（a2）之前、同毫秒内的 a1 必须能翻到
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, "a1\na2\n"u8.ToArray());
+            store.Append(Base + 1000, 0, "a3\n"u8.ToArray());
+            store.Append(Base + 2000, 0, "z1\n"u8.ToArray());
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var all = ReplayQuery.Read(runtime, 0, long.MaxValue).ToList();
+        Assert.Equal(["a1", "a2", "a3", "z1"], all.Select(l => l.Text));
+        var a2 = all[1];
+        var page = ReplayQuery.ReadLinesBefore(runtime, a2.RecordId, a2.UtcMs, 10);
+        Assert.True(page.AnchorFound);
+        Assert.Equal(["a1"], page.Lines.Select(l => l.Text));
+
+        // F3 核心：锚点 a3 之前同毫秒的 a1、a2 全部返回（时间锚会整批跳过它们）
+        var a3 = all[2];
+        var pageMid = ReplayQuery.ReadLinesBefore(runtime, a3.RecordId, a3.UtcMs, 2);
+        Assert.Equal(["a1", "a2"], pageMid.Lines.Select(l => l.Text));
+        var pageTight = ReplayQuery.ReadLinesBefore(runtime, a3.RecordId, a3.UtcMs, 1);
+        Assert.Equal(["a2"], pageTight.Lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task ReadLinesAfter_AncorEvictedByPrune_ReanchorsToValidStart()
+    {
+        // F1：锚点所在分段被容量淘汰后，续读返回新有效起点的数据（AnchorFound=false）。
+        // 每条记录 53B（> segmentBytes 64B 的一半）→ 各自独占分段，可精确淘汰最旧段。
+        using (var store = Seed())
+        {
+            var pad = new string('y', 40);
+            var enc = System.Text.Encoding.UTF8;
+            store.Append(Base + 1000, 0, enc.GetBytes("old-1 " + pad + "\n"));
+            store.Append(Base + 1100, 0, enc.GetBytes("old-2 " + pad + "\n"));
+            store.Append(Base + 1200, 0, enc.GetBytes("keep-1 " + pad + "\n"));
+            store.Dispose();
+        }
+        await using var runtime = Runtime();
+        var page1 = ReplayQuery.ReadLinesAfter(runtime, null, 0, long.MaxValue, 10);
+        var anchor = page1.Lines[0];                            // 锚定 old-1
+        Assert.StartsWith("old-1", anchor.Text);
+
+        // 容量淘汰：总占用约 159B > 120B → 淘汰最旧的 old-1 段（53B），
+        // old-2/keep-1 保留 —— 锚点因此失效。
+        using (var store = Seed())
+        {
+            store.Prune(150);   // 180B → 淘汰 old-1 段（60B）后 120B ≤ 150B，old-2/keep-1 保留
+            store.Dispose();
+        }
+        var prunedRange = ReplayQuery.GetRange(runtime);
+        Assert.True(prunedRange.Revision > 0);                  // 存储修订已变化
+        var page2 = ReplayQuery.ReadLinesAfter(runtime, anchor.RecordId, anchor.UtcMs, long.MaxValue, 10);
+        Assert.False(page2.AnchorFound);                        // 锚点被淘汰 → 重新定位
+        Assert.StartsWith("old-2", page2.Lines.Select(l => l.Text).First());
+        Assert.StartsWith("keep-1", page2.Lines.Select(l => l.Text).Last());
+    }
+
+    [Fact]
+    public async Task ReadLines_HexMode_NeverReportsPendingTail()
+    {
+        // HEX 记录语义：每条记录独立成行，不存在文本尾行合并
+        using (var store = Seed())
+        {
+            store.Append(Base + 1000, 0, new byte[] { 0xDE, 0xAD });   // 无换行
+            store.Dispose();
+        }
+        await using var runtime = Runtime(d => d.Format = DataLogFormat.Hex);
+        var page = ReplayQuery.ReadLinesAfter(runtime, null, 0, long.MaxValue, 10);
+        Assert.Single(page.Lines);
+        Assert.False(page.PendingTail);                          // HEX 不产生待完成尾行
+        Assert.StartsWith("OUT DE", page.Lines[0].Text);
+    }
 }

@@ -103,7 +103,8 @@ public static class ReplayQuery
     }
 
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
-        CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null)
+        CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null,
+        bool startMidLine = false)
     {
         if (end < start) yield break;
         var store = Open(mapping, out var owned, readOnly: strict);
@@ -124,7 +125,10 @@ public static class ReplayQuery
         var line = new StringBuilder();
         long time = 0;
         string recordId = "";
-        bool knownStart = false;
+        // startMidLine：起点位于一条已知未完成尾行的中间（GUI 向下续读）。
+        // 此时该行以换行结束时应视为 Complete=true——行首虽不在本段枚举内，
+        // 但内容与宿主已显示的尾行相接，重组后即为完整行。
+        bool knownStart = startMidLine;
         bool splitLine = false;
         try
         {
@@ -263,6 +267,111 @@ public static class ReplayQuery
             return [.. days];
         }
         finally { if (owned) store.Dispose(); }
+    }
+
+    /// <summary>GUI 日志回溯分页结果。
+    /// AnchorFound=false 表示分页锚点所在分段已被容量淘汰（调用方应重新定位到
+    /// 有效历史范围）；Exhausted=true 表示已到达存储末尾（After）/有效起点（Before）；
+    /// PendingTail=true 表示末行是仍在增长的未完成尾行（HEX 记录恒为 false）。</summary>
+    public sealed record PagedLines(IReadOnlyList<Line> Lines, bool AnchorFound, bool Exhausted, bool PendingTail);
+
+    /// <summary>从记录位置锚点之后继续读取（不含锚点行本身），供 GUI 向下翻页。
+    /// 与逐毫秒时间锚不同，RecordId（分段:偏移:字符位）在同一字节内容下稳定，
+    /// 同一毫秒内的多条日志不会互相遮蔽。锚点所在分段被容量淘汰时 AnchorFound=false，
+    /// 返回的是从当前有效数据起点起能取到的行——调用方据此重新定位并更新状态提示。
+    /// anchorId 为 null 时从有效历史起点读取（首次加载）。</summary>
+    public static PagedLines ReadLinesAfter(MappingRuntime mapping, string? anchorId, long anchorMs,
+        long end, int count, int anchorTextLength = int.MaxValue, bool anchorIncomplete = false,
+        CancellationToken ct = default)
+    {
+        if (count <= 0) return new PagedLines([], true, true, false);
+        var range = GetRange(mapping);
+        if (range.Earliest is not long earliest) return new PagedLines([], true, true, false);
+        var start = anchorId is null ? earliest : Math.Max(earliest, anchorMs);
+        var lines = new List<Line>(count + 1);
+        bool seen = anchorId is null;
+        bool stale = false;
+        bool exhausted = true;
+        var en = Read(mapping, start, end, ct, startMidLine: anchorIncomplete).GetEnumerator();
+        try
+        {
+            while (en.MoveNext())
+            {
+                var line = en.Current;
+                if (!seen && !stale)
+                {
+                    if (line.RecordId == anchorId)
+                    {
+                        if (anchorIncomplete && line.Text.Length > anchorTextLength)
+                        {
+                            // 尾行已增长：该行是待原位替换的重组结果（其前的同毫秒行
+                            // 均已显示），清掉暂存前缀后从这行开始返回
+                            seen = true;
+                            lines.Clear();
+                        }
+                        else
+                        {
+                            seen = true;                                  // 锚点行原样重现：跳过
+                            lines.Clear();
+                            continue;
+                        }
+                    }
+                    else if (line.UtcMs > anchorMs) stale = true;         // 锚点已被淘汰：已扫过的行即有效数据
+                }
+                if (!seen && !stale) { lines.Add(line); continue; }       // 锚点前的行暂存（stale 时它们是有效数据）
+                lines.Add(line);
+                if (lines.Count > count) { lines.RemoveAt(lines.Count - 1); exhausted = false; break; }
+            }
+        }
+        finally { en.Dispose(); }
+        var pendingTail = exhausted && lines.Count > 0 && !lines[^1].Complete;
+        return new PagedLines(lines, seen, exhausted, pendingTail);
+    }
+
+    /// <summary>读取记录位置锚点之前的最后 count 行（不含锚点行），供 GUI 向上翻页。
+    /// 同一毫秒内位于锚点之前的日志一并返回，不会因时间锚被整批跳过。锚点所在分段
+    /// 被容量淘汰时 AnchorFound=false，返回从当前有效历史起点起的行——调用方据此把
+    /// 窗口头部裁剪到有效起点。扫描窗从锚点前 1 分钟起成倍回扩，避免全库扫描。</summary>
+    public static PagedLines ReadLinesBefore(MappingRuntime mapping, string anchorId, long anchorMs,
+        int count, CancellationToken ct = default)
+    {
+        if (count <= 0) return new PagedLines([], true, true, false);
+        var range = GetRange(mapping);
+        if (range.Earliest is not long earliest) return new PagedLines([], true, true, false);
+        long span = 60_000;
+        long scanStart = Math.Max(earliest, anchorMs - span);
+        while (true)
+        {
+            var pre = new List<Line>();
+            bool seen = false, overshot = false;
+            foreach (var line in Read(mapping, scanStart, anchorMs, ct))
+            {
+                if (line.RecordId == anchorId) { seen = true; break; }
+                if (line.UtcMs > anchorMs) { overshot = true; break; }     // 锚点已被淘汰
+                pre.Add(line);
+            }
+            if (seen)
+            {
+                var from = Math.Max(0, pre.Count - count);
+                var page = pre.GetRange(from, pre.Count - from);
+                bool atStart = from == 0 && scanStart <= earliest;
+                return new PagedLines(page, true, atStart, false);
+            }
+            if (overshot || scanStart <= earliest)
+            {
+                // 锚点已被淘汰：重新定位——从有效历史起点返回前 count 行
+                var page = new List<Line>(count);
+                bool exhausted = true;
+                foreach (var line in Read(mapping, earliest, anchorMs, ct))
+                {
+                    if (page.Count >= count) { exhausted = false; break; }
+                    page.Add(line);
+                }
+                return new PagedLines(page, false, exhausted, false);
+            }
+            span = Math.Min(anchorMs - earliest, span * 4);
+            scanStart = Math.Max(earliest, anchorMs - span);
+        }
     }
 
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>
