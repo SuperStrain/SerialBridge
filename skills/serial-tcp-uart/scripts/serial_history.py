@@ -70,8 +70,40 @@ def main():
     if not args.https and args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: plaintext HTTP over LAN; use --https via an encrypted tunnel on untrusted networks",
               file=sys.stderr)
-    if args.max_output_bytes < 1 or args.max_output_lines < 1 or args.offset < 0:
+    if args.max_output_bytes < (3 if args.format == "json" else 1) or args.max_output_lines < 1 or args.offset < 0:
         p.error("invalid output limit")
+    if args.mapping_id and args.mapping_port is not None:
+        p.error("select only one mapping identifier")
+    if args.mapping_port is not None and not 1 <= args.mapping_port <= 65535:
+        p.error("invalid mapping port")
+    if not 1 <= args.api_port <= 65535:
+        p.error("invalid API port")
+    if args.last and (args.start or args.end):
+        p.error("--last conflicts with --start/--end")
+    if args.cursor and (args.offset or args.pagination == "offset" or args.last):
+        p.error("--cursor conflicts with --offset, --pagination offset or --last")
+    if args.count_only and args.action != "search":
+        p.error("--count-only requires search")
+    if args.max_matches is not None and (args.action != "search" or not 1 <= args.max_matches <= 1000000):
+        p.error("--max-matches requires search and a value from 1 to 1000000")
+    if args.max_bytes is not None and not 4096 <= args.max_bytes <= 524288:
+        p.error("--max-bytes must be between 4096 and 524288")
+    if args.buckets is not None and not 1 <= args.buckets <= 256:
+        p.error("--buckets must be between 1 and 256")
+    for name in ("before_lines", "after_lines"):
+        value = getattr(args, name)
+        if value is not None and not 0 <= value <= (100 if args.action == "search" else 2000):
+            p.error(name + " out of range")
+    if args.limit < (0 if args.action == "tail" else 1) or args.limit > 2000:
+        p.error("--limit out of range")
+    if args.max_records is not None and not 0 <= args.max_records <= 2000:
+        p.error("--max-records must be between 0 and 2000")
+    if args.action == "context" and not (args.record_id or args.utc_ms is not None):
+        p.error("context requires --record-id or --utc-ms")
+    if args.overflow_file and args.capture:
+        p.error("--overflow-file and --capture are mutually exclusive")
+    if args.order and args.action not in ("read", "search"):
+        p.error("--order requires read or search")
     params = {}
     if args.mapping_id:
         params["mapping_id"] = args.mapping_id
@@ -130,8 +162,8 @@ def main():
         if not multiplier:
             p.error("--last requires s, m, h or d")
         duration = int(args.last[:-1])
-        if duration <= 0:
-            p.error("--last must be positive")
+        if duration <= 0 or duration * multiplier > 365 * 86400:
+            p.error("--last must be positive and at most 365 days")
         start = end - duration * multiplier * 1000
     else:
         if not args.start:
@@ -145,18 +177,26 @@ def main():
     if end is not None:
         params["end"] = end
     if args.action in ("read", "search"):
-        if args.order == "desc":
+        needs_cursor = args.order == "desc" or (args.action == "search" and any(v is not None for v in (args.before_lines, args.after_lines, args.max_matches)))
+        if needs_cursor and (args.offset or args.pagination == "offset"):
+            p.error("requested features require cursor pagination")
+        if needs_cursor:
             capabilities = request("capabilities", {}, optional=True)
-            if not capabilities or "descending" not in capabilities.get("features", []):
-                p.error("server does not advertise descending queries")
-            if args.offset or args.pagination == "offset":
-                p.error("descending queries require cursor pagination")
+            required = []
+            if args.order == "desc":
+                required.append("descending")
+            if args.action == "search" and (args.before_lines is not None or args.after_lines is not None):
+                required.append("search_context")
+            if args.max_matches is not None:
+                required.append("max_matches")
+            if not capabilities or any(feature not in capabilities.get("features", []) for feature in required):
+                p.error("server does not advertise requested query features")
             params["pagination"] = "cursor"
         if args.cursor:
             params.update(pagination="cursor", cursor=args.cursor, offset=0)
         elif args.pagination == "cursor":
             params["pagination"] = "cursor"
-        elif args.pagination == "auto" and args.offset == 0:
+        elif args.pagination == "auto" and args.offset == 0 and not needs_cursor:
             capabilities = request("capabilities", {}, optional=True)
             if capabilities and "cursor" in capabilities.get("pagination", []):
                 params["pagination"] = "cursor"
