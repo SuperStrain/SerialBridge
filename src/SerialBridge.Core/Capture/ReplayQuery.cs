@@ -234,7 +234,7 @@ public static class ReplayQuery
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>
     /// 查询窗口从 1 分钟起成倍回扩，直到凑满行数或到达有效历史起点。
     public static IReadOnlyList<Line> ReadLastLines(MappingRuntime mapping, long anchor, int count,
-        CancellationToken ct = default, Func<Line, bool>? filter = null)
+        CancellationToken ct = default, Func<Line, bool>? filter = null, bool strict = false)
     {
         if (count <= 0 || anchor == long.MinValue) return [];
         var range = GetRange(mapping);
@@ -246,7 +246,7 @@ public static class ReplayQuery
             ct.ThrowIfCancellationRequested();
             long start = Math.Max(earliest, end - Math.Min(span, end - earliest));
             var lines = new Queue<Line>(Math.Min(count, 4096));
-            foreach (var line in Read(mapping, start, end, ct))
+            foreach (var line in Read(mapping, start, end, ct, strict: strict))
             {
                 if (filter is not null && !filter(line)) continue;
                 if (lines.Count == count) lines.Dequeue();
