@@ -173,7 +173,7 @@ public sealed class ReplaySegmentStore : IDisposable
     // Sealing on the read path uses buffered flush only: queries must not pay
     // for an fsync every drag of the timeline. Segments deleted externally are
     // skipped so a query reports less data instead of failing outright.
-    public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default)
+    public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default, bool strict = false)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
         var handles = new List<FileStream>();
@@ -187,7 +187,11 @@ public sealed class ReplaySegmentStore : IDisposable
                 {
                     ct.ThrowIfCancellationRequested();
                     var path = FilePath(segment.Id, ".seg");
-                    if (!File.Exists(path)) continue;
+                    if (!File.Exists(path))
+                    {
+                        if (strict) throw new IOException("Replay snapshot segment is missing");
+                        continue;
+                    }
                     handles.Add(new FileStream(path, FileMode.Open,
                         FileAccess.Read, FileShare.Read | FileShare.Delete));
                 }
@@ -196,9 +200,14 @@ public sealed class ReplaySegmentStore : IDisposable
             {
                 using var reader = new BinaryReader(handle);
                 var segmentId = Guid.ParseExact(Path.GetFileNameWithoutExtension(handle.Name), "N");
-                while (TryRead(reader, out var record))
+                while (handle.Position < handle.Length)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (!TryRead(reader, out var record))
+                    {
+                        if (strict) throw new IOException("Replay snapshot segment is corrupt");
+                        break;
+                    }
                     if (record!.UtcMs >= startUtcMs && record.UtcMs <= endUtcMs)
                         yield return record with { SegmentId = segmentId };
                 }
