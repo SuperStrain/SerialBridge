@@ -206,25 +206,63 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (!Authorized(request.AuthHeader)) { await SendAsync(client, 401, "{\"error\":\"unauthorized\"}"); return; }
         if (request.Method != "GET") { await SendAsync(client, 405, "{\"error\":\"read_only\"}"); return; }
         if (!_slots.Wait(0)) { await SendThenCloseAsync(client, 429, "{\"error\":\"too_many_requests\"}"); return; }
+        using var disconnected = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        // This single-request HTTP service treats peer EOF as cancellation;
+        // clients must keep the connection open until the response is received.
+        var monitor = MonitorConnectionAsync(client.Client, disconnected);
         try
         {
             await HandleAsync(request, async (value, status) =>
             {
+                disconnected.Token.ThrowIfCancellationRequested();
                 var body = JsonSerializer.SerializeToUtf8Bytes(value);
                 if (body.Length > MaxResponseBytes)
                     await SendAsync(client, 413, "{\"error\":\"response_too_large\"}");
                 else
                     await SendAsync(client, status, Encoding.UTF8.GetString(body));
-            });
+            }, disconnected.Token);
         }
-        finally { _slots.Release(); }
+        catch (OperationCanceledException) when (disconnected.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException or ObjectDisposedException)
+        {
+            if (!disconnected.IsCancellationRequested)
+                await SendAsync(client, 500, "{\"error\":\"history_read_failed\"}");
+        }
+        finally
+        {
+            disconnected.Cancel();
+            try { await monitor; }
+            finally { _slots.Release(); }
+        }
+
+    }
+
+    private static async Task MonitorConnectionAsync(Socket socket, CancellationTokenSource disconnected)
+    {
+        try
+        {
+            while (!disconnected.IsCancellationRequested)
+            {
+                await Task.Delay(250, disconnected.Token);
+                if (socket.Poll(0, SelectMode.SelectError) ||
+                    (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)! != 0 ||
+                    (socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0))
+                {
+                    disconnected.Cancel();
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        { disconnected.Cancel(); }
     }
 
     private bool Authorized(string auth) =>
         auth.StartsWith("Bearer ", StringComparison.Ordinal) &&
             CryptographicOperations.FixedTimeEquals(Volatile.Read(ref _token), Encoding.UTF8.GetBytes(auth[7..]));
 
-    private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json)
+    private async Task HandleAsync(HttpRequestData c, Func<object, int, Task> json, CancellationToken clientToken)
     {
         // 鉴权与只读检查已在占用并发槽之前完成（HandleClientAsync）
         var path = c.Path;
@@ -320,7 +358,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         if (path.EndsWith("/tail") || path.EndsWith("/context"))
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(clientToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(30));
             await WriteNeighborhoodAsync(mapping, path, q, available, timeout.Token, json);
             return;
@@ -329,7 +367,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             (q["pagination"] == "cursor" || q["cursor"] is not null ||
              (path.EndsWith("/search") && (q["before_lines"] is not null || q["after_lines"] is not null || q["max_matches"] is not null))))
         {
-            await WriteCursorPageAsync(mapping, path, q, available, json);
+            await WriteCursorPageAsync(mapping, path, q, available, json, clientToken);
             return;
         }
         if (!long.TryParse(q["start"], out var start) || !long.TryParse(q["end"], out var end) || start > end ||
@@ -362,7 +400,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 ? includes.All(m => m!(text)) : includes.Any(m => m!(text))) &&
                 !excludes.Any(m => m!(text));
         }
-        using var request = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(clientToken);
         request.CancelAfter(TimeSpan.FromSeconds(30));
         if (path.EndsWith("/stats"))
         {
@@ -483,7 +521,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     }
 
     private async Task WriteCursorPageAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
-        string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json)
+        string path, NameValueCollection q, ReplayQuery.Range available, Func<object, int, Task> json, CancellationToken clientToken)
     {
         if (q["offset"] is not (null or "0"))
         { await json(new { error = "cursor_offset_conflict" }, 400); return; }
@@ -562,11 +600,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         int bytes = 0;
         string? reason = null, next = null;
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        using var clientRegistration = clientToken.Register(cursor.Lifetime.Cancel);
         try
         {
             while (true)
             {
-                _stop.Token.ThrowIfCancellationRequested();
+                clientToken.ThrowIfCancellationRequested();
                 if (elapsed.ElapsedMilliseconds >= 30000) { reason = "query_timeout"; break; }
                 if (cursor.Pending is null)
                 {
@@ -599,6 +638,12 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         {
             cursor.Dispose();
             throw;
+        }
+        clientRegistration.Dispose();
+        if (clientToken.IsCancellationRequested)
+        {
+            cursor.Dispose();
+            clientToken.ThrowIfCancellationRequested();
         }
         if (reason is "page_limit" or "response_limit" or "query_timeout" or "record_too_large" or "match_limit")
         {
