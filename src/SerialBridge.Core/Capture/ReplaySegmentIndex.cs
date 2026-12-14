@@ -7,8 +7,10 @@ namespace SerialBridge.Core.Capture;
 public sealed class ReplaySegmentIndex
 {
     private readonly string _connectionString;
+    private readonly bool _readOnly;
     public ReplaySegmentIndex(string directory, bool readOnly = false)
     {
+        _readOnly = readOnly;
         if (!readOnly) Directory.CreateDirectory(directory);
         _connectionString = new SqliteConnectionStringBuilder
         {
@@ -100,10 +102,19 @@ public sealed class ReplaySegmentIndex
 
     private bool ReadFlag(string key) => ReadMetadata(key) != 0;
 
+    private static bool HasTable(SqliteConnection db, string name)
+    {
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$name;";
+        command.Parameters.AddWithValue("$name", name);
+        return command.ExecuteScalar() is not null;
+    }
+
     private long ReadMetadata(string key)
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
+        if (_readOnly && !HasTable(db, "ReplayMetadata")) return 0;
         cmd.CommandText = "SELECT Value FROM ReplayMetadata WHERE Key=$key;";
         cmd.Parameters.AddWithValue("$key", key);
         return cmd.ExecuteScalar() is long value ? value : 0;
@@ -151,6 +162,7 @@ public sealed class ReplaySegmentIndex
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
+        if (_readOnly && !HasTable(db, "ReplayLoss")) return [];
         cmd.CommandText = "SELECT FirstUtcMs, LastUtcMs, Blocks, Bytes FROM ReplayLoss ORDER BY BucketUtcMs;";
         using var reader = cmd.ExecuteReader();
         var result = new List<Loss>();
