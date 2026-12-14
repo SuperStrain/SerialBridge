@@ -11,8 +11,15 @@ public static class ReplayQuery
     static ReplayQuery() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     /// <summary>Earliest/Latest 为当前存活数据的边界；Evicted 表示已有早期日志
     /// 因容量到达被淘汰（Earliest 之下曾有过数据）。</summary>
-    public sealed record Range(long? Earliest, long? Latest, long Bytes, bool Evicted);
-    public sealed record Line(long UtcMs, string Text);
+    public sealed record Range(long? Earliest, long? Latest, long Bytes, bool Evicted)
+    {
+        public bool HasMissingData { get; init; }
+    }
+    public sealed record Line(long UtcMs, string Text)
+    {
+        public string RecordId { get; init; } = "";
+        public bool Complete { get; init; } = true;
+    }
     /// <summary>[Start, End) 之间无任何记录的缺失区间（毫秒）。</summary>
     public sealed record Gap(long StartUtcMs, long EndUtcMs);
 
@@ -50,9 +57,9 @@ public static class ReplayQuery
         try
         {
             var segments = store.GetSegments(long.MinValue, long.MaxValue);
-            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted);
+            if (segments.Count == 0) return new(null, null, 0, store.HasEvicted) { HasMissingData = store.HasMissingData };
             return new(segments.Min(s => s.FirstUtcMs), segments.Max(s => s.LastUtcMs),
-                segments.Sum(s => s.SizeBytes), store.HasEvicted);
+                segments.Sum(s => s.SizeBytes), store.HasEvicted) { HasMissingData = store.HasMissingData };
         }
         finally { if (owned) store.Dispose(); }
     }
@@ -68,6 +75,7 @@ public static class ReplayQuery
         var decoder = encoding.GetDecoder();
         var line = new StringBuilder();
         long time = 0;
+        string recordId = "";
         try
         {
             foreach (var record in store.Read(start, end, ct))
@@ -75,7 +83,7 @@ public static class ReplayQuery
                 if (config.Format == DataLogFormat.Hex)
                 {
                     yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
-                        Convert.ToHexString(record.Data));
+                        Convert.ToHexString(record.Data)) { RecordId = $"{record.SegmentId:N}:{record.FileOffset}:0" };
                     continue;
                 }
                 if (record.Direction != 0) continue;
@@ -83,18 +91,27 @@ public static class ReplayQuery
                 int count = decoder.GetChars(record.Data, 0, record.Data.Length, chars, 0, false);
                 for (int i = 0; i < count; i++)
                 {
-                    if (line.Length == 0) time = record.UtcMs;
+                    if (line.Length == 0)
+                    {
+                        time = record.UtcMs;
+                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                    }
                     if (chars[i] == '\n' || line.Length >= 16384)
                     {
-                        yield return new(time, line.ToString().TrimEnd('\r'));
+                        yield return new(time, line.ToString().TrimEnd('\r'))
+                        {
+                            RecordId = recordId,
+                            Complete = chars[i] == '\n'
+                        };
                         line.Clear();
                         if (chars[i] == '\n') continue;
                         time = record.UtcMs;
+                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
                     }
                     line.Append(chars[i]);
                 }
             }
-            if (line.Length > 0) yield return new(time, line.ToString());
+            if (line.Length > 0) yield return new(time, line.ToString()) { RecordId = recordId, Complete = false };
         }
         finally { if (owned) store.Dispose(); }
     }
