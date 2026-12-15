@@ -71,7 +71,7 @@
                                        Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
                             <TextBlock Text="{Binding CaptureStatusText}" FontSize="11" Foreground="#0891B2"
                                        Cursor="Hand" MouseLeftButtonDown="OnCaptureBadgeClick"
-                                       ToolTip="打开串口日志目录" TextTrimming="CharacterEllipsis"
+                                       ToolTip="日志回溯" TextTrimming="CharacterEllipsis"
                                        Visibility="{Binding HasCaptureStatus, Converter={StaticResource BoolToVisibility}}" />
                         </StackPanel>
                     </StackPanel>
@@ -150,10 +150,10 @@
                                    Visibility="{Binding RowActionsLevel, RelativeSource={RelativeSource AncestorType=ui:FluentWindow}, Converter={StaticResource IntAtLeastToVisibility}, ConverterParameter=1}">
                             <ui:SymbolIcon Symbol="ArrowSwap24" FontSize="16" />
                         </ui:Button>
-                        <ui:Button Margin="5,0,0,0" Padding="9,6" ToolTip="打开日志目录"
+                        <ui:Button Margin="5,0,0,0" Padding="9,6" ToolTip="日志回溯"
                                    Command="{Binding OpenCaptureFolderCommand}"
                                    Visibility="{Binding RowActionsLevel, RelativeSource={RelativeSource AncestorType=ui:FluentWindow}, Converter={StaticResource IntAtLeastToVisibility}, ConverterParameter=2}">
-                            <ui:SymbolIcon Symbol="Folder24" FontSize="16" />
+                            <ui:SymbolIcon Symbol="History24" FontSize="16" />
                         </ui:Button>
                         <ui:Button Margin="5,0,0,0" Padding="9,6" ToolTip="编辑映射"
                                    Command="{Binding EditCommand}"
@@ -171,7 +171,7 @@
                             <ui:Button.ContextMenu>
                                 <ContextMenu>
                                     <MenuItem Header="数据监控" Command="{Binding OpenMonitorCommand}" />
-                                    <MenuItem Header="打开日志目录" Command="{Binding OpenCaptureFolderCommand}" />
+                                    <MenuItem Header="日志回溯" Command="{Binding OpenCaptureFolderCommand}" />
                                     <Separator />
                                     <MenuItem Header="编辑映射" Command="{Binding EditCommand}" />
                                     <MenuItem Header="删除映射" Command="{Binding DeleteCommand}" />

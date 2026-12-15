@@ -142,11 +142,11 @@ public sealed class ConfigStore
             m.DataLog ??= new DataLogConfig();
             m.DataLog.RetentionDays = Math.Clamp(m.DataLog.RetentionDays, 7, 365);
             m.DataLog.MaxFileMB = Math.Clamp(m.DataLog.MaxFileMB, 10, 500);
-            if (m.DataLog.Enabled && string.IsNullOrWhiteSpace(m.DataLog.Directory))
-                m.DataLog.Enabled = false;   // 无目录的启用配置视为未启用
+            m.DataLog.MaxStorageMB = Math.Clamp(m.DataLog.MaxStorageMB, 64, 102400);
             if (!usedPorts.Add(m.ListenPort))
                 m.ListenPort = FindFreePort(usedPorts); // 防止配置里端口重复导致启动互斥
         }
+        s.General.ReplayApiPort = s.General.ReplayApiPort is < 1024 or > 65535 ? 8765 : s.General.ReplayApiPort;
     }
 
     /// <summary>格式归一化：仅接受 Text/Hex（大小写不敏感），其余视为 Text。</summary>

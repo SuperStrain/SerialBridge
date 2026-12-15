@@ -2,6 +2,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using SerialBridge.Core.Bridge;
+using SerialBridge.Core.Capture;
 using SerialBridge.Core.Config;
 using SerialBridge.Core.Logging;
 using SerialBridge.Core.History;
@@ -27,6 +28,20 @@ public static class AppServices
     private static readonly object _shutdownGate = new();
     private static Task? _shutdownTask;
     private static LanDiscoverySwitch? _discoverySwitch;
+    private static ReplayHistoryServer? _historyServer;
+
+    /// <summary>历史服务因与已保存映射端点冲突而未启动时的原因（null = 无冲突）。</summary>
+    public static string? HistoryBlockedReason { get; private set; }
+    /// <summary>持有冲突端点优先权的映射 Id（编辑该映射时允许保持其原有端口）。</summary>
+    public static Guid? HistoryBlockedMappingId { get; private set; }
+    /// <summary>历史服务是否已完成监听绑定（异步绑定重试成功后为 true）。</summary>
+    public static bool HistoryServerBound => _historyServer?.IsBound == true;
+    /// <summary>历史服务绑定最终失败的原因（重试耗尽；null = 未失败）。</summary>
+    public static string? HistoryServerBindError => _historyServer?.BindError;
+    /// <summary>历史服务实际运行端口（构造时使用的值，区别于设置中可能尚未生效的待生效端口）。</summary>
+    public static int? HistoryActualPort { get; private set; }
+    /// <summary>历史服务实际远程访问设置（同上，区别于待生效配置）。</summary>
+    public static bool? HistoryActualRemote { get; private set; }
 
     public static AppSettings Settings { get; private set; } = new();
     public static ConfigStore ConfigStore { get; private set; } = new();
@@ -69,15 +84,88 @@ public static class AppServices
             try { Discovery.Start(); }
             catch (Exception ex) { LogX.Error("局域网发现服务启动失败：" + ex.Message, ex); }
         }
+        try
+        {
+            if (ConfigStore.LoadFailed)
+                throw new InvalidOperationException("配置加载失败，历史日志服务未启动。");
+            if (string.IsNullOrWhiteSpace(Settings.General.ReplayApiToken))
+            {
+                Settings.General.ReplayApiToken = GeneralSettings.DefaultReplayApiToken;
+                // 此时映射尚未恢复，直接保存已加载的配置，避免覆盖映射列表。
+                ConfigStore.Save(Settings);
+            }
+            // 历史服务让位于已保存的串口映射：升级老用户可能存在与默认 8765
+            // 冲突的映射端点（无论是否自动运行），原有映射端点优先。
+            if (ListenEndpoints.FindHistoryConflict(Settings.Mappings,
+                    Settings.General.ReplayApiPort, Settings.General.ReplayApiRemote) is { } conflict)
+            {
+                HistoryBlockedReason =
+                    $"端口 {Settings.General.ReplayApiPort} 与映射「{conflict.Name}」" +
+                    $"（{conflict.ListenIp}:{conflict.ListenPort}）冲突，历史日志服务未启动。";
+                HistoryBlockedMappingId = conflict.Id;
+                LogX.Warn("历史日志服务未启动：" + HistoryBlockedReason + " 调整端口后重启应用生效。");
+            }
+            else
+            {
+                HistoryBlockedReason = null;
+                HistoryBlockedMappingId = null;
+                _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
+                    Settings.General.ReplayApiRemote);
+                HistoryActualPort = Settings.General.ReplayApiPort;
+                HistoryActualRemote = Settings.General.ReplayApiRemote;
+                _historyServer.Start();
+            }
+        }
+        catch (Exception ex) { LogX.Warn("历史日志服务启动失败：" + ex.Message); }
         _initialized = true;
 
         StartupHelper.SetLaunchOnStartup(Settings.General.LaunchOnStartup);
         LogX.Info($"全局服务初始化完成（主题：{Settings.General.Theme}）");
     }
 
+    /// <summary>更换历史日志服务的访问令牌：设置页“重新生成”后立即生效，旧令牌随即失效，
+    /// 不需要重启应用。服务没有启动成功时没有可更换的对象。</summary>
+    public static void UpdateReplayApiToken(string token) => _historyServer?.UpdateToken(token);
+
     /// <summary>
     /// 启动时恢复所有已保存的映射；其中勾选了“自动运行”且允许恢复的映射自动启动。
     /// </summary>
+    /// <summary>清理不属于任何现存映射的孤儿回溯目录（后台执行，不阻塞启动）。
+    /// 未引用目录按 7 天宽限期处理（见 SweepOrphanDirectories）；配置加载失败
+    /// 时映射清单不可信（可能为空），直接跳过清扫以免误删历史。</summary>
+    public static void SweepOrphanReplayDirectories()
+    {
+        if (ConfigStore.LoadFailed)
+        {
+            LogX.Warn("配置文件加载失败，本次跳过孤儿回溯目录清理（防止误删历史日志）。");
+            return;
+        }
+        try
+        {
+            var liveIds = Settings.Mappings.Select(m => m.Id).ToHashSet();
+            var defaultRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SerialBridge", "captures");
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { defaultRoot };
+            foreach (var m in Settings.Mappings)
+                if (!string.IsNullOrWhiteSpace(m.DataLog.Directory))
+                    roots.Add(Path.Combine(m.DataLog.Directory, "SerialBridge-replay"));
+            foreach (var root in roots)
+            {
+                var result = ReplaySegmentStore.SweepOrphanDirectories(root, liveIds);
+                if (result.Marked > 0)
+                    LogX.Info($"孤儿回溯目录新标记 {result.Marked} 个（7 天宽限期内保留）");
+                if (result.Restored > 0)
+                    LogX.Info($"回溯目录恢复映射引用，取消孤儿标记 {result.Restored} 个");
+                if (result.Retained > 0)
+                    LogX.Info($"跳过显式保留的回溯目录 {result.Retained} 个（用户选择保留，永久保留）");
+                if (result.Removed > 0)
+                    LogX.Info($"已清理孤儿回溯目录 {result.Removed} 个（宽限期已满）");
+            }
+        }
+        catch (Exception ex) { LogX.Warn($"孤儿回溯目录清理失败：{ex.Message}"); }
+    }
+
     public static async Task RestoreMappingsAsync()
     {
         foreach (var cfg in Settings.Mappings)
@@ -196,6 +284,7 @@ public static class AppServices
                 SaveSettings,
                 async () =>
                 {
+                    if (_historyServer is not null) await _historyServer.DisposeAsync();
                     if (_discoverySwitch is not null) await _discoverySwitch.StopForShutdownAsync();
                     if (Discovery is not null) await Discovery.DisposeAsync();
                 },

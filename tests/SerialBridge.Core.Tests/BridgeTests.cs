@@ -16,6 +16,7 @@ namespace SerialBridge.Core.Tests;
 public sealed class BridgeTests : IAsyncLifetime
 {
     private readonly ITestOutputHelper _output;
+    private readonly List<string> _tempDataLogDirs = [];
     private FakePortFactory _factory = null!;
     private int _port;
 
@@ -29,7 +30,14 @@ public sealed class BridgeTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    public Task DisposeAsync() => Task.CompletedTask;
+    public async Task DisposeAsync()
+    {
+        foreach (var dir in _tempDataLogDirs)
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+        await Task.CompletedTask;
+    }
 
     private MappingRuntime CreateRuntime(Action<MappingConfig>? setup = null)
     {
@@ -40,9 +48,19 @@ public sealed class BridgeTests : IAsyncLifetime
             ListenIp = "127.0.0.1",
             ListenPort = _port,
             ReconnectIntervalMs = 500,
+            // DataLog 默认开启且 Directory 为空会落到真实 %LocalAppData% 捕获根目录，
+            // 测试必须显式隔离到临时目录，不得污染用户数据。
+            DataLog = NewTempDataLog(),
         };
         setup?.Invoke(config);
         return new MappingRuntime(config, _factory);
+
+        DataLogConfig NewTempDataLog()
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "sbtest-bridge", Guid.NewGuid().ToString("N"));
+            _tempDataLogDirs.Add(dir);
+            return new DataLogConfig { Directory = dir };
+        }
     }
 
     private static int GetFreePort()

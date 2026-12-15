@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using SerialBridge.App.Services;
 using SerialBridge.Core.Config;
+using SerialBridge.Core.Management;
 using SerialBridge.Core.Models;
 
 namespace SerialBridge.App.ViewModels;
@@ -42,12 +43,11 @@ public partial class MappingEditViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ClientModeIsSingle))]
     private bool _isSingleClient = true;
     [ObservableProperty] private int _maxClients = 8;
-    [ObservableProperty] private bool _dataLogEnabled;
+    [ObservableProperty] private bool _dataLogEnabled = true;
     [ObservableProperty] private string _dataLogDirectory = "";
     [ObservableProperty] private int _dataLogFormatIndex;       // 0=文本 1=HEX
     [ObservableProperty] private int _dataLogEncodingIndex;     // 0=UTF-8 1=GBK（仅文本模式）
-    [ObservableProperty] private string _dataLogRetentionDaysText = "30";
-    [ObservableProperty] private string _dataLogMaxFileMBText = "50";
+    [ObservableProperty] private string _dataLogMaxFileMBText = "512";
     [ObservableProperty] private bool _autoReconnect = true;
     [ObservableProperty] private string _reconnectSecondsText = "3";
     [ObservableProperty] private bool _autoStart;
@@ -57,6 +57,10 @@ public partial class MappingEditViewModel : ObservableObject
     public bool ClientModeIsSingle => IsSingleClient;
 
     public bool Confirmed { get; private set; }
+
+    /// <summary>编辑来源映射的 Id（新增时为 Guid.Empty）；用于判断当前映射是否
+    /// 持有与历史日志 API 冲突端点的优先权。</summary>
+    public Guid OriginalId { get; } = Guid.Empty;
 
     public MappingEditViewModel(MappingConfig? source)
     {
@@ -68,6 +72,7 @@ public partial class MappingEditViewModel : ObservableObject
         if (source is not null)
         {
             Title = "编辑映射";
+            OriginalId = source.Id;
             var c = source;
             _name = c.Name;
             _portName = c.PortName;
@@ -87,8 +92,7 @@ public partial class MappingEditViewModel : ObservableObject
             _dataLogDirectory = c.DataLog.Directory;
             _dataLogFormatIndex = c.DataLog.Format == DataLogFormat.Hex ? 1 : 0;
             _dataLogEncodingIndex = c.DataLog.TextEncoding == DataLogTextEncoding.Gbk ? 1 : 0;
-            _dataLogRetentionDaysText = c.DataLog.RetentionDays.ToString();
-            _dataLogMaxFileMBText = c.DataLog.MaxFileMB.ToString();
+            _dataLogMaxFileMBText = c.DataLog.MaxStorageMB.ToString();
             OnPropertyChanged(nameof(Name));
         }
     }
@@ -97,11 +101,8 @@ public partial class MappingEditViewModel : ObservableObject
     public int BaudRate =>
         int.TryParse(BaudRateText?.Trim(), out var b) ? b : -1;
 
-    partial void OnDataLogEnabledChanged(bool value)
-    {
-        if (value && string.IsNullOrWhiteSpace(DataLogDirectory))
-            PickDataLogDirectory();
-    }
+    [RelayCommand]
+    private void ResetDataLogDirectory() => DataLogDirectory = "";
 
     [RelayCommand]
     private void PickDataLogDirectory()
@@ -153,12 +154,24 @@ public partial class MappingEditViewModel : ObservableObject
             return Fail("多客户端模式的最大连接数应在 2 – 64 之间。");
         if (!double.TryParse(ReconnectSecondsText, out var secs) || secs < 0.5 || secs > 60)
             return Fail("自动重连间隔应在 0.5 – 60 秒之间。");
-        if (DataLogEnabled && string.IsNullOrWhiteSpace(DataLogDirectory))
-            return Fail("已启用串口日志，但未选择存储目录。");
-        if (!int.TryParse(DataLogRetentionDaysText, out var retention) || retention is < 7 or > 365)
-            return Fail("日志保留天数应在 7 – 365 之间。");
-        if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 10 or > 500)
-            return Fail("单日志文件上限应在 10 – 500 MB 之间。");
+        if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 64 or > 102400)
+            return Fail("容量上限应在 64 – 102400 MB 之间。");
+
+        // 历史日志 API 端点冲突：同时检查实际运行端点与待生效配置（两者可能不同，
+        // 因为端口/远程访问修改需重启才生效）。升级场景下持有优先权的原有映射放行。
+        // 1) 实际运行端点：服务正在监听的端口，立即冲突
+        if (AppServices.HistoryActualPort is { } actualPort)
+        {
+            var actualIp = ListenEndpoints.HistoryBindIp(AppServices.HistoryActualRemote == true);
+            if (ListenEndpoints.Conflicts(ListenIp, port, actualIp, actualPort))
+                return Fail($"TCP 端口 {port} 与正在运行的历史日志服务端口 {actualPort} 冲突。" +
+                    "请改用其他端口，或重启应用使新端口生效后再试。");
+        }
+        // 2) 待生效配置：重启后才会生效的历史端口
+        var pendingIp = ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote);
+        if (ListenEndpoints.Conflicts(ListenIp, port, pendingIp, AppServices.Settings.General.ReplayApiPort)
+            && AppServices.HistoryBlockedMappingId != OriginalId)
+            return Fail($"TCP 端口 {port} 与历史日志 API 待生效端口 {AppServices.Settings.General.ReplayApiPort} 冲突（重启后生效），请改用其他端口。");
 
         return new MappingConfig
         {
@@ -182,8 +195,7 @@ public partial class MappingEditViewModel : ObservableObject
                 Directory = DataLogDirectory,
                 Format = DataLogFormatIndex == 1 ? DataLogFormat.Hex : DataLogFormat.Text,
                 TextEncoding = DataLogEncodingIndex == 1 ? DataLogTextEncoding.Gbk : DataLogTextEncoding.Utf8,
-                RetentionDays = retention,
-                MaxFileMB = maxFile,
+                MaxStorageMB = maxFile,
             },
         };
     }

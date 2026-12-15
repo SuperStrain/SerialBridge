@@ -81,7 +81,7 @@ https://github.com/user-attachments/assets/e6fa1c20-761f-4ae9-a3da-4ff2781e7a71
 SerialBridge 同样支持普通 TCP 客户端和人工调试工具；**它提供的是透明串口通道，而不是内置 AI 模型或无需授权的自动控制系统**。
 
 <div align="center">
-  <img src="docs/assets/serialbridge-agent-workflow-zh.svg" alt="AI Agent 通过局域网 TCP 访问 SerialBridge，再经串口双向连接嵌入式开发板" width="100%" />
+  <img src="docs/assets/serialbridge-agent-workflow-zh.svg" alt="AI Agent 通过独立的实时 TCP 和只读历史 HTTP 通道访问 SerialBridge，串口数据异步持久化" width="100%" />
 </div>
 
 > **透明透传**：SerialBridge 转发原始字节，不将 TCP 流量包装成 Telnet 或其他控制协议。实际串口参数由 Windows 端映射配置决定。
@@ -98,11 +98,39 @@ SerialBridge 同样支持普通 TCP 客户端和人工调试工具；**它提供
 | 🛡️ **断线恢复** | 串口拔插后可自动重连；端口占用检测、慢客户端保护、写入队列背压 |
 | 💻 **内置串口终端** | WebView2 + xterm.js，逐键透传、文本搜索、滚动历史、字体缩放 |
 | ⚡ **快捷命令与宏** | 终端底部可显示常用命令按钮；Text / HEX、CR / LF / CRLF、分步延时与取消 |
-| 📊 **实时监控与日志** | HEX / ASCII、收发方向、时间戳、统计、导出及可配置日志采集 |
+| 📊 **实时数据监控** | HEX / ASCII、收发方向、时间戳、统计及导出 |
+| 📜 **串口日志回溯** | 默认持续记录、双向滚动、搜索、时间戳与按范围导出；独立容量限制 |
+| 🔍 **历史日志 HTTP API** | AI Agent 无需实时串口连接即可按时间、关键词和记录 ID 查询历史、统计与分析上下文 |
 | 🖥️ **桌面体验** | WPF Fluent 风格、深浅主题、系统托盘、开机自启、映射恢复 |
 | 📦 **安装与更新** | Windows 安装包 / 便携 ZIP、GitHub Releases 更新检查、升级保留配置 |
 
 > 宏是**固定延时的顺序发送**，不自动等待设备 Shell 提示符或命令执行完成。详见 [快捷命令与宏说明](docs/快捷命令与宏.md)。
+
+## 📜 日志回溯：让 AI Agent 分析过去的设备状态
+
+不仅可以实时操作设备，SerialBridge 还会按映射持续记录串口数据（默认启用），即使没有终端或 Agent 连接，也能在之后回看设备启动、异常和运行日志。
+
+- **本地回溯**：在映射行点击 **日志回溯**，双向滚动浏览历史与最新输出，支持时间戳、搜索、按范围导出和清空。
+- **持久化存储**：默认每条映射 512 MB，可独立调整目录和容量；超限优先淘汰最旧数据，不按固定天数清理。支持 UTF-8 / GBK 文本和双向 HEX 记录。
+- **只读 HTTP API（1.1）**：提供映射发现、历史范围、读取、关键词/正则搜索、最近日志、记录上下文、统计和能力发现。无需打开实时串口会话，不占用 TCP 串口客户端名额。
+- **Agent 分析**：通过配套 `serial_history.py` 按时间定位异常、统计关键词、获取前后文；支持 Cursor 分页、JSON/JSONL 输出和日志完整性提示。
+
+默认局域网访问开启，HTTP 端口为 `8765`，Bearer 令牌为 `sb-history-token`（脚本自动携带）。使用与实时 TCP 串口服务相同的主机 IP，映射端口仍为例中的 `9001`。在 **设置 → 日志回溯** 可查看默认存储根、修改 HTTP 端口、局域网访问及令牌。
+
+```bash
+# 查看最近 50 行历史日志
+python3 skills/serial-tcp-uart/scripts/serial_history.py \
+  --host 192.168.1.100 --mapping-port 9001 tail --limit 50
+
+# 统计最近一小时的异常关键词及时间分布
+python3 skills/serial-tcp-uart/scripts/serial_history.py \
+  --host 192.168.1.100 --mapping-port 9001 stats --last 1h \
+  --keywords error,timeout --buckets 12
+```
+
+推荐先确认日志范围，再用统计、搜索与上下文缩小问题范围；大范围遍历优先使用 Cursor，而非 Offset。历史日志可能因容量淘汰或记录异常而不完整，分析时应检查返回状态。
+
+默认令牌为公开值，HTTP 不加密；请仅在可信局域网中使用，不要直接暴露至公网。详见 [日志回溯使用说明](docs/用户使用说明.md#62-日志回溯) · [History API 参考](skills/serial-tcp-uart/references/history-api.md)。
 
 ## 🌐 两台 SerialBridge 之间的远程串口操作
 
@@ -154,7 +182,9 @@ flowchart LR
         UI["串口映射 / 远程连接 / 设置"]
         TERM["统一串口终端<br/>WebView2 + xterm.js"]
         MACRO["快捷命令 / 宏"]
-        MON["本机映射监控 / 日志"]
+        MON["本机映射监控"]
+        REPLAY["ReplayWindow<br/>日志回溯窗口"]
+        HTTP["ReplayHistoryServer<br/>只读 HTTP · 默认 8765"]
     end
     subgraph CORE["SerialBridge.Core · .NET 8"]
         subgraph HOST["本机串口服务端"]
@@ -170,7 +200,12 @@ flowchart LR
             RESP["LanDiscoveryResponder"]
         end
         SESSION["ITerminalSession<br/>本机 / 远程终端抽象"]
-        STORE["ConfigStore · Capture · Logging"]
+        STORE["ConfigStore · Logging"]
+        subgraph HISTORY["持久化日志回溯"]
+            CAP["SerialCaptureService"] --> SEG["ReplaySegmentStore"]
+            SEG --> IDX["ReplaySegmentIndex<br/>SQLite"]
+            QUERY["ReplayQuery"] --> SEG
+        end
     end
     UI --> MM
     UI --> RM
@@ -179,10 +214,14 @@ flowchart LR
     TERM <--> SESSION
     MACRO --> SESSION
     MON -.-> MR
+    MR --> CAP
+    REPLAY --> QUERY
+    HTTP --> QUERY
     SESSION <--> MR
     SESSION <--> RS
     SP <--> DEVICE["本机 COM / 开发板"]
-    TS <--> CLIENT["局域网 TCP 客户端 / AI Agent"]
+    TS <-->|实时 TCP| CLIENT["TCP 客户端 / AI Agent<br/>serial_session.py"]
+    HTTP <-->|HTTP GET · Bearer| AGENT["AI Agent<br/>serial_history.py"]
     RS <--> SERVER["远端原始 TCP 串口服务"]
     SCAN -. "UDP 39001 查询" .-> RESP
     RESP -. "需显式开启发现" .-> SCAN
@@ -192,14 +231,17 @@ flowchart LR
     classDef app fill:#e8f0ff,stroke:#477dd6,color:#123d81
     classDef core fill:#eff6ff,stroke:#6c97c9,color:#15375d
     classDef edge fill:#e7f7ee,stroke:#3a9e72,color:#185c3e
-    class UI,TERM,MACRO,MON app
+    class UI,TERM,MACRO,MON,REPLAY,HTTP app
     class MM,MR,SP,TS,RM,RS,SCAN,RESP,SESSION,STORE core
-    class DEVICE,CLIENT,SERVER edge
+    class DEVICE,CLIENT,SERVER,AGENT edge
+    classDef history fill:#e5f5ed,stroke:#56a487,color:#175d45
+    class CAP,SEG,IDX,QUERY history
 ```
 
 - **语言与框架：** C#、.NET 8、WPF、WPF-UI、CommunityToolkit.Mvvm
 - **双角色：** 同一个 SerialBridge 既可提供本机 COM→TCP 服务，也可主动连接其他原始 TCP 串口服务；内置终端通过 `ITerminalSession` 抽象支持本机和远程会话。
 - **可选发现：** `LanDiscoveryScanner` 与 `LanDiscoveryResponder` 通过 UDP 39001 交换可用映射元数据，只有手动允许发现的服务端才响应；串口数据始终通过原始 TCP 传输。
+- **日志回溯：** `SerialCaptureService` 异步采集，`ReplaySegmentStore` 与 SQLite 索引持久化；`ReplayQuery` 为本地回溯窗口与只读 HTTP API 提供查询能力。
 - **串口与网络：** `System.IO.Ports`、`TcpListener` / Socket、`System.Threading.Channels`
 - **终端：** WebView2 + xterm.js
 - **测试与发布：** xUnit、模拟串口、GitHub Actions、Inno Setup
@@ -232,11 +274,14 @@ dotnet publish src/SerialBridge.App -c Release -r win-x64 --self-contained true 
 | [开发者构建指南](docs/编译与打包说明.md) | 环境、编译、安装包与发布 |
 | [测试记录与已知限制](docs/测试记录.md) | 测试范围、问题及手工验证事项 |
 | [远程客户端与局域网发现指南](docs/用户使用说明.md#35-远程-tcp-客户端与局域网发现) | 发现远端 COM、手动连接、重连与防火墙排查 |
-| [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) | 供自动化代理通过 TCP 操作串口的技能与脚本 |
+| [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) | 供自动化代理实时操作串口及查询历史日志的技能与脚本 |
+| [History API 参考](skills/serial-tcp-uart/references/history-api.md) | 只读历史接口、查询参数、分页及错误处理 |
 
 ## 🔐 安全须知
 
 **原始 TCP 桥接默认没有加密、身份认证或 Telnet 协议处理，不能等同于 SSH 的安全性。** 局域网发现开关默认关闭；开启后同网段其他软件可能读取设备名和开放串口映射信息，发现结果并非经过身份认证。 建议只在可信局域网中使用，配置合适的监听地址和 Windows 防火墙规则，**不要直接暴露到公网**。
+
+历史日志 HTTP API 与原始 TCP 透传独立：默认开启局域网访问，使用公开的默认 Bearer 令牌，不提供传输加密。对于敏感日志，请重新生成令牌、限制防火墙来源或关闭局域网访问，并使用可信加密隧道。
 
 多客户端模式下，串口数据会向多个客户端广播，写入按队列序列化，但不同客户端的请求与响应**不会自动配对**。快捷宏若含有密码，当前会写入本地配置文件，建议不要保存真实敏感凭据。
 

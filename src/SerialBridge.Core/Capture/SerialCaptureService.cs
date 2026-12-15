@@ -23,6 +23,8 @@ public sealed class SerialCaptureOptions
     public DataLogFormat Format { get; init; } = DataLogFormat.Text;
     public DataLogTextEncoding TextEncoding { get; init; } = DataLogTextEncoding.Utf8;
     public int RetentionDays { get; init; } = 30;
+    public bool Replay { get; init; }
+    public long MaxStorageBytes { get; init; } = 512L * 1024 * 1024;
     public long MaxFileBytes { get; init; } = 50L * 1024 * 1024;
     public long MinFreeDiskBytes { get; init; } = 500L * 1024 * 1024;
     public int QueueCapacity { get; init; } = 2048;
@@ -47,6 +49,14 @@ public sealed class SerialCaptureService : IDisposable
     private readonly Channel<CaptureEntry> _queue;
     private readonly CancellationTokenSource _cts = new();
     private Task? _writerTask;
+    private volatile ReplaySegmentStore? _replay;
+    // Serializes lazy recovery, loss-summary commits and explicit history reset.
+    // Never acquired by Enqueue/CountDropped: disk IO cannot block forwarding.
+    private readonly object _replayGate = new();
+    private DateTime _nextReplayPublish;
+    private DateTime _nextPrune;
+    public ReplaySegmentStore? ReplayStore => _stopping ? null : _replay;
+    internal bool WriterCompleted => _writerTask is null || _writerTask.IsCompleted;
     private StreamWriter? _writer;
     private string? _currentFile;
     private long _currentFileSize;
@@ -55,11 +65,13 @@ public sealed class SerialCaptureService : IDisposable
     private int _lastCleanupDate;
     private bool _lineStart = true;   // 写入位置是否处于行首（用于按行注入时间戳）
     private volatile CaptureState _state = CaptureState.Recording;
-    private string? _stateReason;
     private long _droppedBlocks;
     private long _droppedBytes;
+    private readonly object _lossGate = new();
+    private long _pendingLostBlocks, _pendingLostBytes, _lossFirst, _lossLast;
+    private DateTime _nextLossFlush;
     private readonly Decoder _gbkDecoder = Encoding.GetEncoding("GBK").GetDecoder();
-    private bool _stopping;
+    private volatile bool _stopping;
 
     public CaptureState State => _state;
     public string? StateReason { get; private set; }
@@ -99,22 +111,118 @@ public sealed class SerialCaptureService : IDisposable
     /// </summary>
     public void Enqueue(DataDirection direction, byte[] data)
     {
+        // Text capture intentionally excludes IN even when recording is paused.
+        if (_opt.Format == DataLogFormat.Text && direction != DataDirection.SerialToNet) return;
         if (_stopping || State != CaptureState.Recording)
         {
             CountDropped(data.Length);
             return;
         }
-        // Text capture is device output only; do not waste queue capacity on IN.
-        if (_opt.Format == DataLogFormat.Text && direction != DataDirection.SerialToNet) return;
         var copy = (byte[])data.Clone();
         if (!_queue.Writer.TryWrite(new CaptureEntry(_opt.Clock(), direction, copy)))
             CountDropped(copy.Length);
     }
 
-    private void CountDropped(int length)
+    private void CountDropped(int length, DateTime? time = null)
     {
         Interlocked.Increment(ref _droppedBlocks);
         Interlocked.Add(ref _droppedBytes, length);
+        if (!_opt.Replay) return;
+        var stamp = new DateTimeOffset((time ?? _opt.Clock()).ToUniversalTime()).ToUnixTimeMilliseconds();
+        lock (_lossGate)
+        {
+            _lossFirst = _pendingLostBlocks == 0 ? stamp : Math.Min(_lossFirst, stamp);
+            _lossLast = _pendingLostBlocks == 0 ? stamp : Math.Max(_lossLast, stamp);
+            _pendingLostBlocks++;
+            _pendingLostBytes += length;
+        }
+    }
+
+    private ReplaySegmentStore EnsureReplayStore()
+    {
+        lock (_replayGate)
+            return _replay ??= new ReplaySegmentStore(_opt.Directory);
+    }
+
+    // Non-HTTP history browsing may recover existing history even before the
+    // first device byte arrives, but only through the capture's own initializer.
+    internal ReplaySegmentStore? OpenReplayForBrowsing()
+    {
+        lock (_replayGate)
+        {
+            if (_stopping || WriterCompleted) return null;
+            if (_replay is not null) return _replay;
+            if (!Directory.Exists(Path.Combine(_opt.Directory, "segments"))) return null;
+            return EnsureReplayStore();
+        }
+    }
+
+    private (long First, long Last, long Blocks, long Bytes) TakePendingLoss()
+    {
+        lock (_lossGate)
+        {
+            var loss = (_lossFirst, _lossLast, _pendingLostBlocks, _pendingLostBytes);
+            _pendingLostBlocks = _pendingLostBytes = 0;
+            _lossFirst = _lossLast = 0;
+            return loss;
+        }
+    }
+
+    private void RestorePendingLoss((long First, long Last, long Blocks, long Bytes) loss)
+    {
+        if (loss.Blocks == 0) return;
+        lock (_lossGate)
+        {
+            _lossFirst = _pendingLostBlocks == 0 ? loss.First : Math.Min(loss.First, _lossFirst);
+            _lossLast = _pendingLostBlocks == 0 ? loss.Last : Math.Max(loss.Last, _lossLast);
+            _pendingLostBlocks += loss.Blocks;
+            _pendingLostBytes += loss.Bytes;
+        }
+    }
+
+    // Serialize taking and committing a summary with reset. The producer lock
+    // is only held while moving counters, never while touching disk or SQLite.
+    private void FlushLoss()
+    {
+        if (!_opt.Replay) return;
+        lock (_replayGate)
+        {
+            var loss = TakePendingLoss();
+            if (loss.Blocks == 0) return;
+            try
+            {
+                EnsureReplayStore().RecordLoss(loss.First, loss.Last, loss.Blocks, loss.Bytes);
+            }
+            catch
+            {
+                RestorePendingLoss(loss);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Clear history and pending loss summaries at the same logical
+    /// boundary. New losses during reset remain pending; a failed/partial reset
+    /// retains the old summary because the old history was not fully cleared.</summary>
+    public bool ResetReplay()
+    {
+        lock (_replayGate)
+        {
+            if (_stopping) throw new InvalidOperationException("日志采集正在停止，请稍后重试。");
+            var store = EnsureReplayStore();
+            var previous = TakePendingLoss();
+            try
+            {
+                if (store.Reset()) return true;
+            }
+            catch
+            {
+                RestorePendingLoss(previous);
+                throw;
+            }
+            RestorePendingLoss(previous);
+            return false;
+        }
     }
 
     public void Dispose()
@@ -174,16 +282,33 @@ public sealed class SerialCaptureService : IDisposable
                     {
                         if (State != CaptureState.Recording)
                         {
-                            CountDropped(e.Data.Length);
+                            CountDropped(e.Data.Length, e.Time);
                             continue;
                         }
                         try
                         {
                             await WriteEntryAsync(e, ct);
+                            if (_replay is not null && DateTime.UtcNow >= _nextReplayPublish)
+                            {
+                                _replay.Publish();   // 发布活跃分段范围，不封存：避免海量小分段
+                                _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
+                            }
+                            // 容量淘汰 + 丢失计数持久化：时间门控，不依赖队列排空
+                            //（持续高频输出时 TryRead 循环可能长期不退出）
+                            if (_replay is not null && DateTime.UtcNow >= _nextPrune)
+                            {
+                                _replay.Prune(_opt.MaxStorageBytes);
+                                _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                            }
+                            if (DateTime.UtcNow >= _nextLossFlush)
+                            {
+                                _nextLossFlush = DateTime.UtcNow.AddSeconds(5);
+                                FlushLoss();
+                            }
                         }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                         {
-                            CountDropped(e.Data.Length);
+                            CountDropped(e.Data.Length, e.Time);
                             HandleWriteFault(ex);
                             break;
                         }
@@ -191,9 +316,30 @@ public sealed class SerialCaptureService : IDisposable
                 }
                 try
                 {
+                    if (_opt.Replay && DateTime.UtcNow >= _nextLossFlush)
+                    {
+                        _nextLossFlush = DateTime.UtcNow.AddSeconds(5);
+                        FlushLoss();
+                    }
                     if (_writer is not null) await _writer.FlushAsync(CancellationToken.None);
+                    if (_replay is not null)
+                    {
+                        // 周期性把 FileStream 缓冲推到操作系统：进程崩溃最多丢
+                        // 一个刷新周期，而不是等待分段封存（最长可达 60 秒）。
+                        _replay.FlushBuffer();
+                        if (DateTime.UtcNow >= _nextReplayPublish)
+                        {
+                            _replay.Publish();   // 同上：发布而不封存
+                            _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
+                        }
+                        if (DateTime.UtcNow >= _nextPrune)
+                        {
+                            _replay.Prune(_opt.MaxStorageBytes);   // 仅按容量淘汰最旧分段
+                            _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                        }
+                    }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                 {
                     HandleWriteFault(ex);
                 }
@@ -207,15 +353,49 @@ public sealed class SerialCaptureService : IDisposable
         }
         finally
         {
+            while (_queue.Reader.TryRead(out var abandoned))
+                CountDropped(abandoned.Data.Length, abandoned.Time);
+            try { FlushLoss(); } catch (Exception ex) { LogX.Warn("回溯日志丢失计数保存失败：" + ex.Message); }
             CloseWriter();
+            lock (_replayGate)
+            {
+                _stopping = true;
+                try { _replay?.Dispose(); } catch (Exception ex) { LogX.Warn("回溯日志关闭失败：" + ex.Message); }
+            }
         }
     }
 
     private async Task WriteEntryAsync(CaptureEntry e, CancellationToken ct)
     {
+        if (_opt.Replay)
+        {
+            // 先确保存储就绪：磁盘已不足（如重启后磁盘被占满）时仍能
+            // 通过淘汰旧数据腾出空间，而不是空转暂停。
+            var replay = EnsureReplayStore();
+            if (!DiskHasSpace())
+            {
+                // 磁盘保护：先按保留策略淘汰旧数据腾出空间，释放后继续记录，
+                // 仍不足才暂停并告警，空间恢复后自动继续。
+                try
+                {
+                    replay.Prune(Math.Max(0, _opt.MaxStorageBytes / 2));   // 淘汰到一半容量腾出空间
+                    _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                }
+                catch (Exception ex) { LogX.Warn($"磁盘不足清理失败：{ex.Message}"); }
+                if (!DiskHasSpace())
+                {
+                    SetState(CaptureState.DiskShortage, "磁盘空间不足，已清理旧数据仍不足，记录暂停");
+                    CountDropped(e.Data.Length, e.Time);
+                    return;
+                }
+            }
+            replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),
+                e.Direction == DataDirection.SerialToNet ? (byte)0 : (byte)1, e.Data);
+            return;
+        }
         EnsureWriter(e.Time);
 
-        if (_writer is null) { CountDropped(e.Data.Length); return; }
+        if (_writer is null) { CountDropped(e.Data.Length, e.Time); return; }
 
         if (_opt.Format == DataLogFormat.Text)
         {

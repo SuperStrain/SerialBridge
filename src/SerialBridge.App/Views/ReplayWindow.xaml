@@ -1,0 +1,151 @@
+<ui:FluentWindow
+    x:Class="SerialBridge.App.Views.ReplayWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+    Title="日志回溯"
+    Width="1060" Height="680"
+    MinWidth="760" MinHeight="480"
+    WindowStartupLocation="CenterOwner"
+    ExtendsContentIntoTitleBar="True"
+    WindowBackdropType="None"
+    Icon="pack://application:,,,/Assets/app.ico"
+    Opacity="0"
+    Background="#1E1E2E"
+    PreviewKeyDown="OnWindowPreviewKeyDown">
+
+    <ui:FluentWindow.Resources>
+        <!-- 与串口终端一致的自绘深色标题栏按钮（浅色主题下也保持终端视觉） -->
+        <Style x:Key="ReplayCaptionButton" TargetType="Button">
+            <Setter Property="Width" Value="46" />
+            <Setter Property="Height" Value="38" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#C8CEDA" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#3B4261" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ReplayCloseButton" TargetType="Button" BasedOn="{StaticResource ReplayCaptionButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bg" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#D0342C" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ToolCheck" TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#DCD7CF" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="2,0,10,0" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style x:Key="ToolText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#9399B2" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </ui:FluentWindow.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 自绘深色标题栏 -->
+        <Border Grid.Row="0" Background="#181825" Height="38"
+                MouseLeftButtonDown="OnTitleBarMouseLeftButtonDown">
+            <Grid>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                    <ui:SymbolIcon Symbol="History24" FontSize="14" Foreground="#89B4FA" />
+                    <TextBlock x:Name="TitleText" Margin="8,0,0,0" VerticalAlignment="Center" FontSize="12.5"
+                               Foreground="#DCD7CF" Text="{Binding Title, RelativeSource={RelativeSource AncestorType=ui:FluentWindow}}" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Style="{StaticResource ReplayCaptionButton}" Content="&#xE921;"
+                            ToolTip="最小化" Click="OnMinimizeClick" />
+                    <Button x:Name="MaxRestoreButton" Style="{StaticResource ReplayCaptionButton}"
+                            Content="&#xE922;" ToolTip="最大化/还原" Click="OnMaximizeClick" />
+                    <Button Style="{StaticResource ReplayCloseButton}" Content="&#xE8BB;"
+                            ToolTip="关闭" Click="OnCloseClick" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口（右对齐） -->
+        <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <ToggleButton x:Name="StampCheck" Content="时间戳" Click="OnStampChanged" Margin="0,0,6,0"
+                          ToolTip="时间戳开关：勾选后正文行首显示时间（默认不显示；导出时另有选择）" />
+                <ui:Button Content="搜索" Click="OnFindOpenClick"
+                        ToolTip="搜索日志（Ctrl+F）" Margin="0,0,6,0" />
+                <ui:Button x:Name="ExportButton" Content="导出" Click="OnExportClick"
+                        ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
+                <ui:Button x:Name="ExportCancelButton" Content="取消导出"
+                        Click="OnExportCancelClick" Visibility="Collapsed" Margin="-6,0,0,0" />
+                <ui:Button x:Name="ClearButton" Content="清空" Click="OnClearClick" Margin="6,0,0,0"
+                        ToolTip="清空该映射的全部回溯日志（不可恢复，记录继续进行）" />
+            </StackPanel>
+        </Border>
+
+        <!-- 正文：与实时串口终端同一套 WebView2 + xterm.js 渲染（只读历史） -->
+        <Border Grid.Row="2" Background="#1E1E2E">
+            <Grid>
+                <wv2:WebView2 x:Name="Web" Visibility="Hidden"
+                              DefaultBackgroundColor="#1E1E2E" />
+                <Border x:Name="WebViewLoadingHost" Background="#1E1E2E"
+                        IsHitTestVisible="False">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ProgressBar Width="180" Height="3" IsIndeterminate="True"
+                                     Foreground="#89B4FA" Background="#313244" />
+                        <TextBlock x:Name="WebViewLoadingText" Margin="0,14,0,0"
+                                   HorizontalAlignment="Center" FontSize="12.5"
+                                   Foreground="#9399B2" Text="正在初始化日志视图…" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- 状态栏 -->
+        <Border Grid.Row="3" Background="#181825" Padding="12,4,12,6"
+                BorderThickness="0,1,0,0" BorderBrush="#313244">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="StatusText" Grid.Column="0" FontSize="11.5" Foreground="#9399B2"
+                           TextTrimming="CharacterEllipsis" Text="正在加载…" />
+                <TextBlock x:Name="StorageText" Grid.Column="1" FontSize="11.5" Foreground="#9399B2" Margin="16,0,0,0" />
+            </Grid>
+        </Border>
+    </Grid>
+</ui:FluentWindow>

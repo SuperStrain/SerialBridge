@@ -28,6 +28,7 @@ public partial class App : Application
         _releaseGuard = releaseGuard;
 
         AppServices.Initialize();
+        _ = Task.Run(AppServices.SweepOrphanReplayDirectories);   // 后台清扫孤儿回溯目录
 
         ApplyTheme(AppServices.Settings.General.Theme);
 

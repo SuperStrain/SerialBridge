@@ -79,7 +79,7 @@ https://github.com/user-attachments/assets/e6fa1c20-761f-4ae9-a3da-4ff2781e7a71
 Regular TCP clients and human-operated terminals work too. **SerialBridge is a transparent transport, not a built-in AI model or an autonomous device controller.**
 
 <div align="center">
-  <img src="docs/assets/serialbridge-agent-workflow-en.svg" alt="AI agents connect over LAN TCP to SerialBridge, which bridges the physical UART to an embedded device" width="100%" />
+  <img src="docs/assets/serialbridge-agent-workflow-en.svg" alt="AI agents use separate live TCP and read-only history HTTP channels; serial logs are captured asynchronously" width="100%" />
 </div>
 
 > **Transparent forwarding:** SerialBridge transfers raw bytes. It does not wrap connections in Telnet or another control protocol. Serial port settings are configured on the Windows host.
@@ -96,11 +96,39 @@ Regular TCP clients and human-operated terminals work too. **SerialBridge is a t
 | 🛡️ **Connection recovery** | Configurable serial reconnection, occupied-port detection, slow-client protection, and bounded queues |
 | 💻 **Built-in terminal** | WebView2 + xterm.js with direct keystroke forwarding, search, scrollback, and font zoom |
 | ⚡ **Quick commands & macros** | Optional terminal command bar, Text / HEX presets, CR / LF / CRLF, step delays, and cancellation |
-| 📊 **Traffic monitoring & logs** | HEX / ASCII views, direction, timestamps, counters, export, and configurable capture |
+| 📊 **Traffic monitoring** | HEX / ASCII views, direction, timestamps, counters and export |
+| 📜 **Serial Log Replay** | Persistent recording by default, bidirectional history browsing, search, timestamps, range export and per-mapping capacity |
+| 🔍 **History HTTP API** | Read-only historical log access, search, context and statistics for AI agents without a live serial connection |
 | 🖥️ **Windows desktop UX** | Fluent-styled WPF, light/dark theme, system tray, startup and mapping restoration |
 | 📦 **Installation & updates** | Windows installer or portable ZIP, GitHub Releases update checks, settings preserved on upgrade |
 
 > Macros send steps sequentially with **fixed delays**; they do **not** wait for a remote shell prompt or command completion. See [Quick commands & macros](docs/快捷命令与宏.md) (Chinese).
+
+## 📜 Serial Log Replay: analyze past device activity
+
+SerialBridge records serial data per mapping by default while the mapping is running, even when no terminal or agent is connected. Agents and developers can investigate startup logs, past errors, and device activity without maintaining a live serial session.
+
+- **Local replay:** Open **Serial Log Replay** on a mapping to browse older and newer logs, toggle timestamps, search, export a selected range, or clear history.
+- **Persistent storage:** Each mapping has a configurable directory and capacity (512 MB by default). The oldest data is evicted when the capacity is exceeded; there is no fixed time-based retention limit. UTF-8 / GBK text and bidirectional HEX recording are supported.
+- **Read-only History HTTP API (1.1):** Discover mappings and capabilities, inspect available ranges, read, search, tail, retrieve context, and calculate statistics without consuming a live serial TCP client slot.
+- **Agent tooling:** The included `serial_history.py` supports time-window queries, keyword and regex search, record context, cursor pagination, JSON/JSONL output, and data-completeness indicators.
+
+LAN access is enabled by default on HTTP port `8765`, with Bearer token `sb-history-token` automatically supplied by the script. Use the same host IP as the live serial TCP service, but keep the HTTP port separate from the mapping port (here `9001`). The **Settings → Serial Log Replay** section provides the default storage root and HTTP API settings.
+
+```bash
+# Fetch the latest 50 recorded lines
+python3 skills/serial-tcp-uart/scripts/serial_history.py \
+  --host 192.168.1.100 --mapping-port 9001 tail --limit 50
+
+# Count error keywords and inspect their distribution over the past hour
+python3 skills/serial-tcp-uart/scripts/serial_history.py \
+  --host 192.168.1.100 --mapping-port 9001 stats --last 1h \
+  --keywords error,timeout --buckets 12
+```
+
+Start with the available range and statistics, then narrow the search and fetch context. Prefer cursor pagination for large traversals. Check response status and truncation indicators; recorded history may be incomplete due to eviction or capture failures.
+
+The default token is public, and HTTP is unencrypted. Use a trusted LAN only; do not expose this service directly to the Internet. See the [replay user guide](docs/用户使用说明.md#62-日志回溯) and [History API reference](skills/serial-tcp-uart/references/history-api.md) (Chinese).
 
 ## 🌐 Remote serial terminals between two SerialBridge computers
 
@@ -151,7 +179,9 @@ flowchart LR
         UI["Mappings / Remote connections / Settings"]
         TERM["Shared terminal<br/>WebView2 + xterm.js"]
         MACRO["Quick commands / Macros"]
-        MON["Local mapping monitor / Logs"]
+        MON["Local mapping monitor"]
+        REPLAY["ReplayWindow<br/>Local log replay"]
+        HTTP["ReplayHistoryServer<br/>Read-only HTTP · default 8765"]
     end
     subgraph CORE["SerialBridge.Core · .NET 8"]
         subgraph HOST["Local serial server"]
@@ -167,7 +197,12 @@ flowchart LR
             RESP["LanDiscoveryResponder"]
         end
         SESSION["ITerminalSession<br/>Local / remote terminal abstraction"]
-        STORE["ConfigStore · Capture · Logging"]
+        STORE["ConfigStore · Logging"]
+        subgraph HISTORY["Persistent log replay"]
+            CAP["SerialCaptureService"] --> SEG["ReplaySegmentStore"]
+            SEG --> IDX["ReplaySegmentIndex<br/>SQLite"]
+            QUERY["ReplayQuery"] --> SEG
+        end
     end
     UI --> MM
     UI --> RM
@@ -176,10 +211,14 @@ flowchart LR
     TERM <--> SESSION
     MACRO --> SESSION
     MON -.-> MR
+    MR --> CAP
+    REPLAY --> QUERY
+    HTTP --> QUERY
     SESSION <--> MR
     SESSION <--> RS
     SP <--> DEVICE["Local COM / Device"]
-    TS <--> CLIENT["LAN TCP client / AI Agent"]
+    TS <-->|Live TCP| CLIENT["TCP client / AI Agent<br/>serial_session.py"]
+    HTTP <-->|HTTP GET · Bearer| AGENT["AI Agent<br/>serial_history.py"]
     RS <--> SERVER["Remote raw TCP serial server"]
     SCAN -. "UDP 39001 query" .-> RESP
     RESP -. "Discovery is opt-in" .-> SCAN
@@ -189,14 +228,17 @@ flowchart LR
     classDef app fill:#e8f0ff,stroke:#477dd6,color:#123d81
     classDef core fill:#eff6ff,stroke:#6c97c9,color:#15375d
     classDef edge fill:#e7f7ee,stroke:#3a9e72,color:#185c3e
-    class UI,TERM,MACRO,MON app
+    class UI,TERM,MACRO,MON,REPLAY,HTTP app
     class MM,MR,SP,TS,RM,RS,SCAN,RESP,SESSION,STORE core
-    class DEVICE,CLIENT,SERVER edge
+    class DEVICE,CLIENT,SERVER,AGENT edge
+    classDef history fill:#e5f5ed,stroke:#56a487,color:#175d45
+    class CAP,SEG,IDX,QUERY history
 ```
 
 - **Language & UI:** C#, .NET 8, WPF, WPF-UI, CommunityToolkit.Mvvm
 - **Two roles in one app:** SerialBridge can expose local COM ports over TCP and initiate outgoing raw TCP serial sessions. `ITerminalSession` lets the terminal work with local and remote connections.
 - **Optional discovery:** `LanDiscoveryScanner` and `LanDiscoveryResponder` use UDP 39001 to exchange available mapping metadata with opted-in hosts; serial payloads still travel over raw TCP.
+- **Log replay:** `SerialCaptureService` captures asynchronously; `ReplaySegmentStore` and its SQLite index persist history. `ReplayQuery` serves both the local replay window and the read-only HTTP API.
 - **Serial & networking:** `System.IO.Ports`, `TcpListener` / Socket, `System.Threading.Channels`
 - **Terminal:** WebView2 + xterm.js
 - **Testing & packaging:** xUnit, simulated serial streams, GitHub Actions, Inno Setup
@@ -229,11 +271,14 @@ See the [developer build & packaging guide](docs/编译与打包说明.md) (Chin
 | [Developer build guide](docs/编译与打包说明.md) | Toolchain, builds, packaging and publishing (Chinese) |
 | [Tests & known limitations](docs/测试记录.md) | Test history and manual verification notes (Chinese) |
 | [Remote client and LAN discovery guide](docs/用户使用说明.md#35-远程-tcp-客户端与局域网发现) | Remote COM access, discovery, connection management, firewall troubleshooting (Chinese) |
-| [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) | Agent-oriented skill and scripts for using serial mappings over TCP (Chinese) |
+| [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) | Agent-oriented skill and scripts for live serial access and historical log queries (Chinese) |
+| [History API reference](skills/serial-tcp-uart/references/history-api.md) | Read-only endpoints, query parameters, pagination and errors (Chinese) |
 
 ## 🔐 Security
 
 **Raw TCP forwarding has no built-in encryption, authentication, or Telnet negotiation.** Discoverability is disabled by default; when enabled, hosts on the local network can obtain published COM mapping metadata. Discovery replies are unauthenticated. Use SerialBridge on trusted networks only, restrict the listening address and host firewall rules, and **do not expose the bridge directly to the public Internet**.
+
+The History HTTP API is independent of raw TCP forwarding. LAN access is enabled by default with a public default Bearer token and no transport encryption. For sensitive logs, regenerate the token, restrict firewall sources or disable LAN access, and use a trusted encrypted tunnel.
 
 In multi-client mode, serial data is broadcast to connected clients and inbound writes are serialized, but requests and responses from different clients are **not automatically correlated**. Passwords in quick-command presets are currently saved in local configuration; avoid storing sensitive real credentials.
 
