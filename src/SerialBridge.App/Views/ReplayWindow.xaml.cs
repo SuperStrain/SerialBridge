@@ -174,6 +174,11 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                         _hasMoreOlder = true;
                     }
                     break;
+                case "bufferOverflow":
+                    // xterm buffer 已达 scrollback 上限并淘汰前部物理行：
+                    // 裁剪宿主逻辑窗口头部使两端一致，然后整体重设 xterm buffer
+                    _ = HandleBufferOverflowAsync();
+                    break;
                 case "pasteFind":
                     var clip = "";
                     try { if (Clipboard.ContainsText()) clip = Clipboard.GetText(); } catch { }
@@ -508,6 +513,25 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             _loadingChunk = false;
             SendEdgeHandled();   // 页面贴底挂起一个待回执，务必应答，否则翻页永久卡死
         }
+    }
+
+    /// <summary>xterm buffer 溢出（物理行达 scrollback 上限）：裁剪宿主逻辑窗口
+    /// 头部并整体重设，确保 xterm buffer 和宿主逻辑窗口严格一致。
+    /// 裁剪后头部锚点指向新首行，分页状态同步更新。</summary>
+    private async Task HandleBufferOverflowAsync()
+    {
+        if (_loadingChunk || _history.Count <= ChunkLines) return;
+        var trim = Math.Min(ChunkLines, _history.Count);
+        _history.RemoveRange(0, trim);
+        _hasMoreOlder = true;
+        if (_history.Count > 0)
+        {
+            _headId = _history[0].RecordId;
+            _headMs = _history[0].UtcMs;
+        }
+        // 整体重设（xterm buffer 被清空并重写为窗口内容，消除不一致）
+        await SendSetHistoryAsync(_history, "keep");
+        UpdateCaptureStatus();
     }
 
     private async Task<bool> BottomIntentAsync()

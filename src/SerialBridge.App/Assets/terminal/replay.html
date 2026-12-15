@@ -414,22 +414,23 @@
       else term.scrollToBottom();
       refreshFind(false);
       postViewportTime(true);
+      if (term.buffer.active.length >= term.options.scrollback)
+        window.chrome.webview.postMessage({ type: 'bufferOverflow' });
     });
   };
 
   // 在已有内容末尾追加（xterm 保持当前视口位置）
+  // 写入后检测：buffer 达到 scrollback 上限 = xterm 已淘汰前部物理行，
+  // 通知宿主裁剪逻辑窗口头并整体重设，保证 xterm 和宿主窗口一致。
   window.appendB64 = function (b64, times) {
-    var newLines = Array.isArray(times) ? times.length : 0;
-    ensureScrollback(newLines * 3);   // 3x 余量：短行不折行、长行折行比 ≤ 3 的保守估算
+    ensureScrollback(Array.isArray(times) ? times.length : 0);
     if (Array.isArray(times)) lineTimes = lineTimes.concat(times);
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
     term.write(text, () => {
       refreshFind(false);
       postViewportTime(true);
-      // ensureScrollback 已扩容；但如果已达 cap(300000) 仍超限
-      // 则 xterm 可能已淘汰前部行，通知宿主裁剪窗口头部
-      if (term.buffer.active.length > 280000)
-        window.chrome.webview.postMessage({ type: 'bufferPressure', lines: term.buffer.active.length });
+      if (term.buffer.active.length >= term.options.scrollback)
+        window.chrome.webview.postMessage({ type: 'bufferOverflow' });
       window.chrome.webview.postMessage({ type: 'edgeHandled' });
     });
   };
