@@ -144,6 +144,19 @@ public sealed class SerialCaptureService : IDisposable
             return _replay ??= new ReplaySegmentStore(_opt.Directory);
     }
 
+    // Non-HTTP history browsing may recover existing history even before the
+    // first device byte arrives, but only through the capture's own initializer.
+    internal ReplaySegmentStore? OpenReplayForBrowsing()
+    {
+        lock (_replayGate)
+        {
+            if (_stopping || WriterCompleted) return null;
+            if (_replay is not null) return _replay;
+            if (!Directory.Exists(Path.Combine(_opt.Directory, "segments"))) return null;
+            return EnsureReplayStore();
+        }
+    }
+
     private (long First, long Last, long Blocks, long Bytes) TakePendingLoss()
     {
         lock (_lossGate)
@@ -344,7 +357,11 @@ public sealed class SerialCaptureService : IDisposable
                 CountDropped(abandoned.Data.Length, abandoned.Time);
             try { FlushLoss(); } catch (Exception ex) { LogX.Warn("回溯日志丢失计数保存失败：" + ex.Message); }
             CloseWriter();
-            try { _replay?.Dispose(); } catch (Exception ex) { LogX.Warn("回溯日志关闭失败：" + ex.Message); }
+            lock (_replayGate)
+            {
+                _stopping = true;
+                try { _replay?.Dispose(); } catch (Exception ex) { LogX.Warn("回溯日志关闭失败：" + ex.Message); }
+            }
         }
     }
 
