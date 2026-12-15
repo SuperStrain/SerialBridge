@@ -675,29 +675,33 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     private async void OnExportClick(object sender, RoutedEventArgs e)
     {
         if (_first <= 0 || _exporting) return;
-        var dialog = new ReplayExportDialog(_first, _last, _history.Count,
-            ReplayQuery.GetDatesWithData(_mapping)) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-        var start = dialog.RangeStart;
-        var end = dialog.RangeEnd;
-        var includeStamp = dialog.IncludeStamp;
-        var save = new Microsoft.Win32.SaveFileDialog
-        {
-            Filter = "日志文件|*.log|文本文件|*.txt",
-            FileName = SanitizeFileName(_mapping.Config.Name) + "_" +
-                ToLocal(start).ToString("yyyyMMdd_HHmmss") + ".log",
-        };
-        if (save.ShowDialog(this) != true) return;
-
-        _exporting = true;
-        ExportButton.Visibility = Visibility.Collapsed;
-        ExportCancelButton.Visibility = Visibility.Visible;
-        _exportCts = new CancellationTokenSource();
-        var ct = _exportCts.Token;
+        _exporting = true; // also guard asynchronous preparation against re-entry
         var exported = 0;
-        var buffer = _history.ToList();
+        Microsoft.Win32.SaveFileDialog? save = null;
+        bool writing = false;
         try
         {
+            var dates = await Task.Run(() => ReplayQuery.GetDatesWithData(_mapping));
+            if (!IsLoaded) return;
+            var dialog = new ReplayExportDialog(_first, _last, _history.Count, dates) { Owner = this };
+            if (dialog.ShowDialog() != true) return;
+            var start = dialog.RangeStart;
+            var end = dialog.RangeEnd;
+            var includeStamp = dialog.IncludeStamp;
+            save = new Microsoft.Win32.SaveFileDialog
+            {
+                Filter = "日志文件|*.log|文本文件|*.txt",
+                FileName = SanitizeFileName(_mapping.Config.Name) + "_" +
+                    ToLocal(start).ToString("yyyyMMdd_HHmmss") + ".log",
+            };
+            if (save.ShowDialog(this) != true) return;
+
+            ExportButton.Visibility = Visibility.Collapsed;
+            ExportCancelButton.Visibility = Visibility.Visible;
+            _exportCts = new CancellationTokenSource();
+            var ct = _exportCts.Token;
+            var buffer = _history.ToList();
+            writing = true;
             await Task.Run(() =>
             {
                 using var writer = new StreamWriter(save.FileName, false, new UTF8Encoding(false), 65536);
@@ -720,7 +724,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         catch (OperationCanceledException)
         {
             StatusText.Text = $"导出已取消（已写入 {exported} 行）";
-            try { File.Delete(save.FileName); } catch { /* 半成品清理失败可忽略 */ }
+            if (writing && save is not null)
+                try { File.Delete(save.FileName); } catch { /* 半成品清理失败可忽略 */ }
         }
         catch (Exception ex)
         {
