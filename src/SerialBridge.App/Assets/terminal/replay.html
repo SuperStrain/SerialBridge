@@ -43,7 +43,10 @@
     fontSize: 14,
     cursorBlink: false,
     convertEol: false,        // 历史文本由宿主统一转 \r\n
-    scrollback: 100000,
+    // 10 倍余量（200000 物理行 ≈ 40MB）：宿主逻辑行上限 20000，
+    // 长行折行比可达 10:1。ensureScrollback() 在每次写入前动态扩容，
+    // 超过 280000 时通知宿主裁剪窗口头部（缓冲压力消息），不会静默淘汰。
+    scrollback: 200000,
     allowProposedApi: true,
     theme: {
       background: '#1E1E2E',
@@ -362,8 +365,19 @@
       .replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s/, '');
   }
 
+  // 确保 scrollback 容纳当前 buffer + 写入余量：在每次写入前调用。
+  // xterm.js 支持运行时修改 options.scrollback 并立即生效。
+  // 上限 300000（≈60MB），超过后由 bufferPressure 消息通知宿主裁剪。
+  function ensureScrollback(extraRows) {
+    var cap = 300000;
+    var need = term.buffer.active.length + (extraRows || 0) + 5000;
+    if (need > term.options.scrollback && term.options.scrollback < cap)
+      term.options.scrollback = Math.min(need, cap);
+  }
+
   // 整体重设：scrollTop = 'keep'（按内容锚定保持视口）| 'top' | 'bottom' | 行号
   window.setHistoryB64 = function (b64, scrollTop, times) {
+    ensureScrollback(Array.isArray(times) ? times.length : 0);
     lineTimes = Array.isArray(times) ? times : [];
     const buffer = term.buffer.active;
     let anchorRow = -1, anchorText = '';
@@ -405,29 +419,34 @@
 
   // 在已有内容末尾追加（xterm 保持当前视口位置）
   window.appendB64 = function (b64, times) {
+    var newLines = Array.isArray(times) ? times.length : 0;
+    ensureScrollback(newLines * 3);   // 3x 余量：短行不折行、长行折行比 ≤ 3 的保守估算
     if (Array.isArray(times)) lineTimes = lineTimes.concat(times);
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
     term.write(text, () => {
       refreshFind(false);
       postViewportTime(true);
-      // 物理行数接近 scrollback 上限时通知宿主裁剪头部（滑窗同步）；
-      // 5x 余量下仅在极端折行场景触发，宿主滑窗裁剪机制照常处理
-      if (term.buffer.active.length > 90000)
+      // ensureScrollback 已扩容；但如果已达 cap(300000) 仍超限
+      // 则 xterm 可能已淘汰前部行，通知宿主裁剪窗口头部
+      if (term.buffer.active.length > 280000)
         window.chrome.webview.postMessage({ type: 'bufferPressure', lines: term.buffer.active.length });
       window.chrome.webview.postMessage({ type: 'edgeHandled' });
     });
   };
 
   // 原位重写最后一行（未完成尾行的后续内容重组）：宿主在行增长但尚未出现
-  // 新完整行时调用。 回到行首、[2K 清行、写新内容、[J 清掉旧内容
+  // 新完整行时调用。
+ 回到行首、[2K 清行、写新内容、[J 清掉旧内容
   // 换行残留。宿主保证内容不含换行。
   window.replaceLastB64 = function (b64, utcMs) {
+    ensureScrollback(3);   // 替换通常不增加行数，但保险
     if (Array.isArray(utcMs) && utcMs.length) {
       if (lineTimes.length) lineTimes[lineTimes.length - 1] = utcMs[0];
       else lineTimes = [utcMs[0]];
     }
     const text = decodeB64(b64);
-    term.write('[2K' + text + '[J', () => {
+    term.write('
+[2K' + text + '[J', () => {
       refreshFind(false);
       postViewportTime(true);
     });
@@ -465,6 +484,22 @@
   }
 
   window.chrome.webview.postMessage({ type: 'ready' });
+  // TEMP DIAGNOSTIC (removed after testing)
+  window.getReplayDiagnostic = function() {
+    var v = term.buffer.active;
+    var first = v.getLine(0);
+    var last = v.getLine(v.length - 1);
+    return JSON.stringify({
+      physLines: v.length,
+      scrollback: term.options.scrollback,
+      cols: term.cols,
+      logicalLines: lineTimes ? lineTimes.length : 0,
+      firstLine: first ? first.translateToString(true).substring(0, 80) : '',
+      lastLine: last ? last.translateToString(true).substring(0, 80) : '',
+      viewportY: v.viewportY,
+      cursorY: v.cursorY ? v.cursorY : 0
+    });
+  };
 </script>
 </body>
 </html>
