@@ -50,9 +50,13 @@ public sealed class SerialCaptureService : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private Task? _writerTask;
     private volatile ReplaySegmentStore? _replay;
+    // Serializes lazy recovery, loss-summary commits and explicit history reset.
+    // Never acquired by Enqueue/CountDropped: disk IO cannot block forwarding.
+    private readonly object _replayGate = new();
     private DateTime _nextReplayPublish;
     private DateTime _nextPrune;
-    public ReplaySegmentStore? ReplayStore => _replay;
+    public ReplaySegmentStore? ReplayStore => _stopping ? null : _replay;
+    internal bool WriterCompleted => _writerTask is null || _writerTask.IsCompleted;
     private StreamWriter? _writer;
     private string? _currentFile;
     private long _currentFileSize;
@@ -67,7 +71,7 @@ public sealed class SerialCaptureService : IDisposable
     private long _pendingLostBlocks, _pendingLostBytes, _lossFirst, _lossLast;
     private DateTime _nextLossFlush;
     private readonly Decoder _gbkDecoder = Encoding.GetEncoding("GBK").GetDecoder();
-    private bool _stopping;
+    private volatile bool _stopping;
 
     public CaptureState State => _state;
     public string? StateReason { get; private set; }
@@ -134,35 +138,77 @@ public sealed class SerialCaptureService : IDisposable
         }
     }
 
-    // Only the writer thread touches SQLite. Never hold the producer lock during IO.
+    private ReplaySegmentStore EnsureReplayStore()
+    {
+        lock (_replayGate)
+            return _replay ??= new ReplaySegmentStore(_opt.Directory);
+    }
+
+    private (long First, long Last, long Blocks, long Bytes) TakePendingLoss()
+    {
+        lock (_lossGate)
+        {
+            var loss = (_lossFirst, _lossLast, _pendingLostBlocks, _pendingLostBytes);
+            _pendingLostBlocks = _pendingLostBytes = 0;
+            _lossFirst = _lossLast = 0;
+            return loss;
+        }
+    }
+
+    private void RestorePendingLoss((long First, long Last, long Blocks, long Bytes) loss)
+    {
+        if (loss.Blocks == 0) return;
+        lock (_lossGate)
+        {
+            _lossFirst = _pendingLostBlocks == 0 ? loss.First : Math.Min(loss.First, _lossFirst);
+            _lossLast = _pendingLostBlocks == 0 ? loss.Last : Math.Max(loss.Last, _lossLast);
+            _pendingLostBlocks += loss.Blocks;
+            _pendingLostBytes += loss.Bytes;
+        }
+    }
+
+    // Serialize taking and committing a summary with reset. The producer lock
+    // is only held while moving counters, never while touching disk or SQLite.
     private void FlushLoss()
     {
         if (!_opt.Replay) return;
-        long first, last, blocks, bytes;
-        lock (_lossGate)
+        lock (_replayGate)
         {
-            blocks = _pendingLostBlocks;
-            if (blocks == 0) return;
-            bytes = _pendingLostBytes;
-            first = _lossFirst;
-            last = _lossLast;
-            _pendingLostBlocks = _pendingLostBytes = 0;
-        }
-        try
-        {
-            _replay ??= new ReplaySegmentStore(_opt.Directory);
-            _replay.RecordLoss(first, last, blocks, bytes);
-        }
-        catch
-        {
-            lock (_lossGate)
+            var loss = TakePendingLoss();
+            if (loss.Blocks == 0) return;
+            try
             {
-                _lossFirst = _pendingLostBlocks == 0 ? first : Math.Min(first, _lossFirst);
-                _lossLast = _pendingLostBlocks == 0 ? last : Math.Max(last, _lossLast);
-                _pendingLostBlocks += blocks;
-                _pendingLostBytes += bytes;
+                EnsureReplayStore().RecordLoss(loss.First, loss.Last, loss.Blocks, loss.Bytes);
             }
-            throw;
+            catch
+            {
+                RestorePendingLoss(loss);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Clear history and pending loss summaries at the same logical
+    /// boundary. New losses during reset remain pending; a failed/partial reset
+    /// retains the old summary because the old history was not fully cleared.</summary>
+    public bool ResetReplay()
+    {
+        lock (_replayGate)
+        {
+            if (_stopping) throw new InvalidOperationException("日志采集正在停止，请稍后重试。");
+            var store = EnsureReplayStore();
+            var previous = TakePendingLoss();
+            try
+            {
+                if (store.Reset()) return true;
+            }
+            catch
+            {
+                RestorePendingLoss(previous);
+                throw;
+            }
+            RestorePendingLoss(previous);
+            return false;
         }
     }
 
@@ -308,14 +354,14 @@ public sealed class SerialCaptureService : IDisposable
         {
             // 先确保存储就绪：磁盘已不足（如重启后磁盘被占满）时仍能
             // 通过淘汰旧数据腾出空间，而不是空转暂停。
-            _replay ??= new ReplaySegmentStore(_opt.Directory);
+            var replay = EnsureReplayStore();
             if (!DiskHasSpace())
             {
                 // 磁盘保护：先按保留策略淘汰旧数据腾出空间，释放后继续记录，
                 // 仍不足才暂停并告警，空间恢复后自动继续。
                 try
                 {
-                    _replay.Prune(Math.Max(0, _opt.MaxStorageBytes / 2));   // 淘汰到一半容量腾出空间
+                    replay.Prune(Math.Max(0, _opt.MaxStorageBytes / 2));   // 淘汰到一半容量腾出空间
                     _nextPrune = DateTime.UtcNow.AddSeconds(5);
                 }
                 catch (Exception ex) { LogX.Warn($"磁盘不足清理失败：{ex.Message}"); }
@@ -326,7 +372,7 @@ public sealed class SerialCaptureService : IDisposable
                     return;
                 }
             }
-            _replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),
+            replay.Append(new DateTimeOffset(e.Time.ToUniversalTime()).ToUnixTimeMilliseconds(),
                 e.Direction == DataDirection.SerialToNet ? (byte)0 : (byte)1, e.Data);
             return;
         }
