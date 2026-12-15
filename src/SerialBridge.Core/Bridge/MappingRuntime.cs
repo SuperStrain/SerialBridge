@@ -31,6 +31,8 @@ public sealed class MappingRuntime : IAsyncDisposable
     private readonly SerialPortDevice _serial;
     private readonly TcpServerService _tcp;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    // History recovery/reset must not overlap capture publication or shutdown.
+    internal object ReplayLifecycleGate { get; } = new();
     private volatile bool _acceptingWrites;
 
     private long _serialRxBytes;   // 串口收到（→ 发往网络）
@@ -88,6 +90,17 @@ public sealed class MappingRuntime : IAsyncDisposable
         try
         {
             if (_state is MappingState.Running or MappingState.Starting) return;
+            lock (ReplayLifecycleGate)
+            {
+                if (Capture is { WriterCompleted: false })
+                {
+                    _state = MappingState.Faulted;
+                    _faultMessage = "上次日志采集尚未停止，请稍后重试。";
+                    StatusChanged?.Invoke(this);
+                    return;
+                }
+                Capture = null;
+            }
             if (_serialWriterTask is { IsCompleted: false })
             {
                 _state = MappingState.Faulted;
@@ -133,23 +146,26 @@ public sealed class MappingRuntime : IAsyncDisposable
             var token = _writerCts.Token;
             _serialWriterTask = Task.Run(() => SerialWriterLoopAsync(queue, token));
 
-            if (Config.DataLog.Enabled)
+            lock (ReplayLifecycleGate)
             {
-                var capture = new SerialCaptureService(new SerialCaptureOptions
+                if (Config.DataLog.Enabled)
                 {
-                    Directory = Config.DataLog.ReplayDirectory(Config.Id),
-                    Replay = true,
-                    MaxStorageBytes = (long)Config.DataLog.MaxStorageMB * 1024 * 1024,
-                    MappingName = Config.Name,
-                    Format = Config.DataLog.Format,
-                    TextEncoding = Config.DataLog.TextEncoding,
-                    RetentionDays = Config.DataLog.RetentionDays,
-                    MaxFileBytes = (long)Config.DataLog.MaxFileMB * 1024 * 1024,
-                });
-                capture.Start();
-                Capture = capture;
-                capture.StateChanged += () => { try { StatusChanged?.Invoke(this); } catch { } };
-                LogX.Info($"映射「{Config.Name}」日志回溯已启用：{Config.DataLog.ReplayDirectory(Config.Id)}");
+                    var capture = new SerialCaptureService(new SerialCaptureOptions
+                    {
+                        Directory = Config.DataLog.ReplayDirectory(Config.Id),
+                        Replay = true,
+                        MaxStorageBytes = (long)Config.DataLog.MaxStorageMB * 1024 * 1024,
+                        MappingName = Config.Name,
+                        Format = Config.DataLog.Format,
+                        TextEncoding = Config.DataLog.TextEncoding,
+                        RetentionDays = Config.DataLog.RetentionDays,
+                        MaxFileBytes = (long)Config.DataLog.MaxFileMB * 1024 * 1024,
+                    });
+                    capture.Start();
+                    Capture = capture;
+                    capture.StateChanged += () => { try { StatusChanged?.Invoke(this); } catch { } };
+                    LogX.Info($"映射「{Config.Name}」日志回溯已启用：{Config.DataLog.ReplayDirectory(Config.Id)}");
+                }
             }
             _state = MappingState.Running;
             StatusChanged?.Invoke(this);
@@ -180,8 +196,13 @@ public sealed class MappingRuntime : IAsyncDisposable
             var tcpStopMs = stopWatch.ElapsedMilliseconds;
             await _serial.StopAsync().ConfigureAwait(false);
             var serialStopMs = stopWatch.ElapsedMilliseconds - tcpStopMs;
-            Capture?.Dispose();
-            Capture = null;
+            lock (ReplayLifecycleGate)
+            {
+                Capture?.Dispose();
+                // A timed-out writer may still own the directory. Keep the
+                // capture published until it actually stops; no second recovery.
+                if (Capture is null || Capture.WriterCompleted) Capture = null;
+            }
             if (_serialWriterTask is not null)
             {
                 try { await _serialWriterTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
