@@ -166,13 +166,8 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                     UpdateCaptureStatus();
                     break;
                 case "bufferPressure":
-                    // xterm 物理行数接近 scrollback 上限：裁剪窗口头部（滑窗）
-                    if (_history.Count > MaxHistoryLines / 2)
-                    {
-                        var trimCount = Math.Min(ChunkLines, _history.Count);
-                        _history.RemoveRange(0, trimCount);
-                        _hasMoreOlder = true;
-                    }
+                    // 压力裁剪也必须同步锚点和页面，不单独修改宿主列表。
+                    await HandleBufferOverflowAsync();
                     break;
                 case "bufferOverflow":
                     // xterm buffer 已达 scrollback 上限并淘汰前部物理行：
@@ -368,13 +363,9 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         {
             while (_hasMoreOlder && await TopIntentAsync())
             {
-                if (_history.Count >= MaxHistoryLines)
-                {
-                    var trim = Math.Min(ChunkLines, _history.Count);
-                    _history.RemoveRange(_history.Count - trim, trim);
-                    _hasMoreNewer = true;
-                }
-                var take = Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
+                // 先读取前页；确认有数据后再裁剪尾部，避免空页使宿主和页面不一致。
+                var take = _history.Count >= MaxHistoryLines
+                    ? ChunkLines : Math.Min(ChunkLines, MaxHistoryLines - _history.Count);
                 // 记录位置锚点翻页：同毫秒内位于窗口首行之前的日志也能取到（F3）
                 var res = await Task.Run(() =>
                     ReplayQuery.ReadLinesBefore(_mapping, _headId, _headMs, take));
@@ -394,6 +385,13 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                         _headId = _history[0].RecordId;
                         _headMs = _history[0].UtcMs;
                     }
+                    else
+                    {
+                        _headId = _tailId = null;
+                        _headMs = _tailMs = 0;
+                        _tailPending = false;
+                        _hasMoreNewer = false;
+                    }
                     UpdateCaptureStatus();
                     _hasMoreOlder = false;
                     break;
@@ -402,6 +400,12 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 {
                     _hasMoreOlder = false;   // 已到有效历史起点
                     break;
+                }
+                var trimTail = Math.Max(0, _history.Count + res.Lines.Count - MaxHistoryLines);
+                if (trimTail > 0)
+                {
+                    _history.RemoveRange(_history.Count - trimTail, trimTail);
+                    _hasMoreNewer = true;
                 }
                 _history.InsertRange(0, res.Lines);
                 _headId = _history[0].RecordId;
