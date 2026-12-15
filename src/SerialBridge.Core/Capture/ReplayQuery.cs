@@ -31,34 +31,54 @@ public static class ReplayQuery
     /// <summary>[Start, End) 之间无任何记录的缺失区间（毫秒）。</summary>
     public sealed record Gap(long StartUtcMs, long EndUtcMs);
 
-    // Owned stores only open for stopped mappings, so running recovery here is
-    // race-free: it re-indexes a pending file left by a crash so history stays
-    // queryable even before the mapping restarts.
+    // The mapping lifecycle gate covers stopped-store recovery and capture
+    // publication. A capture with no published ReplayStore may still be
+    // initializing (or stopping); in that case only open a read-only view.
     private static ReplaySegmentStore? Open(MappingRuntime mapping, out bool owned, bool readOnly = false)
     {
-        var active = mapping.Capture?.ReplayStore;
-        owned = active is null;
-        if (active is not null) return active;
-        var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
-        if (readOnly)
-            return File.Exists(Path.Combine(directory, "index.db"))
-                ? new ReplaySegmentStore(directory, recover: false, readOnly: true) : null;
-        return Directory.Exists(directory) ? new ReplaySegmentStore(directory, recover: true) : null;
+        lock (mapping.ReplayLifecycleGate)
+        {
+            var capture = mapping.Capture;
+            var active = capture?.ReplayStore;
+            owned = active is null;
+            if (active is not null) return active;
+            var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
+            if (readOnly || capture is { WriterCompleted: false })
+                return File.Exists(Path.Combine(directory, "index.db"))
+                    ? new ReplaySegmentStore(directory, recover: false, readOnly: true) : null;
+            return Directory.Exists(directory) ? new ReplaySegmentStore(directory, recover: true) : null;
+        }
     }
 
-    /// <summary>打开一次只读存储；映射停止（无活动采集）时顺带执行保留策略清理，
-    /// 让停用映射的历史同样按时间与容量淘汰。运行中的映射由写线程周期清理。</summary>
+    /// <summary>停止采集时顺带按容量清理；活动采集由写线程维护。
+    /// 初始化中的采集即使尚未发布 ReplayStore，也不得由查询侧恢复或淘汰。</summary>
     private static ReplaySegmentStore? OpenWithPrune(MappingRuntime mapping, out bool owned)
     {
-        var store = Open(mapping, out owned);
-        if (store is null) return null;
-        if (!owned) return store;
-        try
+        lock (mapping.ReplayLifecycleGate)
         {
-            store.Prune((long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024);   // 仅容量淘汰
+            var store = Open(mapping, out owned);
+            if (store is null || !owned || mapping.Capture is { WriterCompleted: false }) return store;
+            try
+            {
+                store.Prune((long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024);
+            }
+            catch (Exception) { /* 清理失败不影响查询 */ }
+            return store;
         }
-        catch (Exception) { /* 清理失败不影响查询 */ }
-        return store;
+    }
+
+    /// <summary>Coordinate explicit reset with capture initialization, shutdown
+    /// and pending loss summaries. Stopped mappings have no active writer.</summary>
+    public static bool Reset(MappingRuntime mapping)
+    {
+        lock (mapping.ReplayLifecycleGate)
+        {
+            if (mapping.Capture is { WriterCompleted: false } capture)
+                return capture.ResetReplay();
+            var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
+            using var store = new ReplaySegmentStore(directory, recover: false);
+            return store.Reset();
+        }
     }
 
     /// <summary>存储身份令牌：解析后的存储目录绝对路径（大小写不敏感，
