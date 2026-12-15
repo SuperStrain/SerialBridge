@@ -284,14 +284,24 @@
   }
   window.bottomIntent = function () { return bottomIntent; };
   window.topIntent = function () { return topIntent; };
+  const hasScrollRange = () => term.buffer.active.baseY > 0 ||
+    !!(viewport && viewport.scrollHeight - viewport.clientHeight > 2);
+  // At an unscrollable viewport both edges coincide. Only an explicit
+  // downward gesture/button should request newer history in that case.
+  function requestNewer() {
+    bottomIntent = true;
+    topIntent = false;
+    if (loading || edgePostPending) return;
+    edgePostPending = true;
+    window.chrome.webview.postMessage({ type: 'loadNewer' });
+  }
   const checkEdges = () => {
-    if (loading || edgePostPending || !viewport) return;
+    if (loading || edgePostPending || !viewport || !hasScrollRange()) return;
     if (viewport.scrollTop <= 0) {
       edgePostPending = true;
       window.chrome.webview.postMessage({ type: 'loadOlder' });
     } else if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1) {
-      edgePostPending = true;
-      window.chrome.webview.postMessage({ type: 'loadNewer' });
+      requestNewer();
     }
   };
   viewport?.addEventListener('scroll', () => {
@@ -315,7 +325,10 @@
     // xterm buffer position and its DOM viewport while a drag is in progress.
     const domAboveBottom = viewport &&
       viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > 2;
-    jumpBottom.classList.toggle('visible', !atBottom() || !!domAboveBottom);
+    const shortHistory = !hasScrollRange();
+    jumpBottom.textContent = shortHistory ? '↓ 加载最新' : '↓ 回到底部';
+    jumpBottom.title = shortHistory ? '手动加载最新历史日志' : '回到底部';
+    jumpBottom.classList.toggle('visible', shortHistory || !atBottom() || !!domAboveBottom);
   };
   let scrollUpdatePending = false;
   const scheduleScrollStateUpdate = () => {
@@ -332,13 +345,20 @@
   // directly so "回到底部" also appears when the device is completely idle.
   viewport?.addEventListener('pointerup', scheduleScrollStateUpdate);
   viewport?.addEventListener('keyup', scheduleScrollStateUpdate);
-  term.element.addEventListener('wheel', scheduleScrollStateUpdate, { passive: true });
+  term.element.addEventListener('wheel', e => {
+    scheduleScrollStateUpdate();
+    if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey &&
+        e.deltaY > 0 && !hasScrollRange()) requestNewer();
+  }, { passive: true });
   jumpBottom.addEventListener('click', () => {
     term.scrollToBottom();
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
     term.focus();
+    requestNewer(); // scrollToBottom may not move the viewport at all
     scheduleScrollStateUpdate();
   });
+  term.onWriteParsed(scheduleScrollStateUpdate);
+  term.onResize(scheduleScrollStateUpdate);
   scheduleScrollStateUpdate();
   // 补齐加载完成后由宿主调用：用户拖到底部的意图就是看最新，把视口带到真正的底部
   window.scrollToEnd = function () {
