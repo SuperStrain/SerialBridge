@@ -429,4 +429,47 @@ public sealed class ReplayStoreTests : IDisposable
         Assert.False(File.Exists(Path.Combine(dir, ReplaySegmentStore.RetainedMarkFile)));
         Assert.True(Directory.Exists(dir));
     }
+
+    [Fact]
+    public void Reset_PartialFileLock_ReportsFailure_PreservesData()
+    {
+        var store = new ReplaySegmentStore(_dir, segmentBytes: 64);
+        var enc = System.Text.Encoding.UTF8;
+        var pad = new string('y', 40);
+        store.Append(1000, 0, enc.GetBytes("s1 " + pad + "\n"));   // 47B → 独占分段
+        store.Append(2000, 0, enc.GetBytes("s2 " + pad + "\n"));   // → 新分段
+        store.Dispose();
+
+        // 重新打开并以不允许删除共享的句柄占用第一个 .seg 文件
+        var segFiles = Directory.GetFiles(Path.Combine(_dir, "segments"), "*.seg").OrderBy(f => f).ToArray();
+        Assert.True(segFiles.Length >= 2, "需要至少 2 个分段文件");
+        var lockedFs = new FileStream(segFiles[0], FileMode.Open, FileAccess.Read,
+            FileShare.Read);   // FileShare.Read 不含 Delete → File.Delete 会失败
+        try
+        {
+            using var store2 = new ReplaySegmentStore(_dir, segmentBytes: 64);
+            var fullyCleared = store2.Reset();
+            Assert.False(fullyCleared);   // 部分删除失败
+
+            // 被锁定的文件仍在磁盘上，数据完好
+            Assert.True(File.Exists(segFiles[0]));
+            // 已成功删除的文件从磁盘消失
+            Assert.False(File.Exists(segFiles[^1]));
+
+            // 重新打开：未被删除的数据仍在（不会因 Recover 重新出现已"清空"数据）
+            using var store3 = new ReplaySegmentStore(_dir, recover: false, readOnly: true);
+            var remaining = store3.Read(0, long.MaxValue).ToList();
+            // 锁定文件对应的数据保留在索引中（一致状态）
+            Assert.True(remaining.Count > 0);
+        }
+        finally { lockedFs.Dispose(); }
+
+        // 解除占用后重新清空：全部成功
+        using (var store4 = new ReplaySegmentStore(_dir, segmentBytes: 64))
+        {
+            var fullyCleared = store4.Reset();
+            Assert.True(fullyCleared);
+            Assert.False(Directory.GetFiles(Path.Combine(_dir, "segments")).Any());
+        }
+    }
 }

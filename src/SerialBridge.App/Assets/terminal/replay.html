@@ -43,7 +43,7 @@
     fontSize: 14,
     cursorBlink: false,
     convertEol: false,        // 历史文本由宿主统一转 \r\n
-    scrollback: 20000,
+    scrollback: 100000,
     allowProposedApi: true,
     theme: {
       background: '#1E1E2E',
@@ -410,6 +410,10 @@
     term.write(text, () => {
       refreshFind(false);
       postViewportTime(true);
+      // 物理行数接近 scrollback 上限时通知宿主裁剪头部（滑窗同步）；
+      // 5x 余量下仅在极端折行场景触发，宿主滑窗裁剪机制照常处理
+      if (term.buffer.active.length > 90000)
+        window.chrome.webview.postMessage({ type: 'bufferPressure', lines: term.buffer.active.length });
       window.chrome.webview.postMessage({ type: 'edgeHandled' });
     });
   };

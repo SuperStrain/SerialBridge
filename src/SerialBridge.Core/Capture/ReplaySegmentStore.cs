@@ -478,7 +478,12 @@ public sealed class ReplaySegmentStore : IDisposable
 
     /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引，恢复到空库状态。
     /// 在与写入/淘汰相同的锁内执行，映射继续记录时也可安全调用（无需先停止）。</summary>
-    public void Reset()
+    /// <summary>一键清空：丢弃未封存分片，删除全部分片文件并清空索引。
+    /// 返回 true = 全部删除成功；false = 部分文件删除失败（文件和索引保持一致：
+    /// 已删除的文件从索引移除，删除失败的文件保留索引条目和磁盘数据，
+    /// Recover 不会重新发现已删除的文件。调用方应向用户报告清空未完成）。
+    /// 映射运行中可安全调用（无需先停止），录制不中断。</summary>
+    public bool Reset()
     {
         lock (_gate)
         {
@@ -487,15 +492,37 @@ public sealed class ReplaySegmentStore : IDisposable
             _writer = null;
             _stream?.Dispose();
             _stream = null;
+            var failed = new List<string>();
             foreach (var path in Directory.EnumerateFiles(_directory))
             {
                 try { File.Delete(path); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    failed.Add(path);
+                }
             }
-            _index.Clear();
+            if (failed.Count == 0)
+            {
+                // 全部删除成功：正常清空索引
+                _index.Clear();
+            }
+            else
+            {
+                // 部分删除失败：仅移除已删除文件的索引条目，保留失败文件的
+                // 索引条目和磁盘数据（状态一致，Recover 不会重新发现已删除文件）
+                var remaining = Directory.EnumerateFiles(_directory)
+                    .Select(Path.GetFileNameWithoutExtension)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in _index.Find(long.MinValue, long.MaxValue))
+                {
+                    if (!remaining.Contains(entry.Id.ToString("N")))
+                        _index.Remove(entry.Id, evicted: false);
+                }
+            }
             _id = Guid.Empty;
             _first = _last = 0;
-            HasEvicted = false;
+            HasEvicted = failed.Count > 0 ? HasEvicted : false;
+            return failed.Count == 0;
         }
     }
 

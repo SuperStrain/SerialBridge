@@ -165,6 +165,15 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                         ? utcEl.GetInt64() : null;
                     UpdateCaptureStatus();
                     break;
+                case "bufferPressure":
+                    // xterm 物理行数接近 scrollback 上限：裁剪窗口头部（滑窗）
+                    if (_history.Count > MaxHistoryLines / 2)
+                    {
+                        var trimCount = Math.Min(ChunkLines, _history.Count);
+                        _history.RemoveRange(0, trimCount);
+                        _hasMoreOlder = true;
+                    }
+                    break;
                 case "pasteFind":
                     var clip = "";
                     try { if (Clipboard.ContainsText()) clip = Clipboard.GetText(); } catch { }
@@ -595,19 +604,28 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         if (ask != MessageBoxResult.Yes) return;
         try
         {
+            bool fullyCleared = false;
             await Task.Run(() =>
             {
                 var store = _mapping.Capture?.ReplayStore;
                 if (store is not null)
                 {
-                    store.Reset();   // 映射运行中：直接重置活跃存储，记录不中断
+                    fullyCleared = store.Reset();   // 映射运行中：直接重置活跃存储，记录不中断
                     return;
                 }
                 var dir = _mapping.Config.DataLog.ReplayDirectory(_mapping.Config.Id);
                 using var temp = new ReplaySegmentStore(dir, recover: false);
-                temp.Reset();
+                fullyCleared = temp.Reset();
             });
-            // 立即清空视图与状态（不等 2 秒刷新）
+            if (!fullyCleared)
+            {
+                // 部分文件被外部句柄占用，删除失败：文件和索引保持一致，
+                // 数据不会被 Recover 重新发现，但也不算清空成功
+                StatusText.Text = "清空未完成：部分日志文件被占用，请关闭相关窗口后重试";
+                UpdateCaptureStatus();
+                return;
+            }
+            // 全部清空成功：立即清空视图与状态（不等 2 秒刷新）
             _history.Clear();
             _tailId = _headId = null;
             _tailPending = false;

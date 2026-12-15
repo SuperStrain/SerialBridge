@@ -234,6 +234,18 @@ public sealed class SerialCaptureService : IDisposable
                                 _replay.Publish();   // 发布活跃分段范围，不封存：避免海量小分段
                                 _nextReplayPublish = DateTime.UtcNow.AddSeconds(5);
                             }
+                            // 容量淘汰 + 丢失计数持久化：时间门控，不依赖队列排空
+                            //（持续高频输出时 TryRead 循环可能长期不退出）
+                            if (_replay is not null && DateTime.UtcNow >= _nextPrune)
+                            {
+                                _replay.Prune(_opt.MaxStorageBytes);
+                                _nextPrune = DateTime.UtcNow.AddSeconds(5);
+                            }
+                            if (DateTime.UtcNow >= _nextLossFlush)
+                            {
+                                _nextLossFlush = DateTime.UtcNow.AddSeconds(5);
+                                FlushLoss();
+                            }
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or Microsoft.Data.Sqlite.SqliteException)
                         {
