@@ -357,7 +357,11 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     // 向上翻页自动重新定位到有效历史起点，不会返回错误空页。
     private async Task LoadOlderAsync()
     {
-        if (!_webViewReady || _loadingChunk || _history.Count == 0) return;
+        if (!_webViewReady || _loadingChunk || _history.Count == 0)
+        {
+            SendEdgeHandled();
+            return;
+        }
         _loadingChunk = true;
         try
         {
@@ -435,8 +439,13 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
     // 保证无论日志积累多久都能滚到最新；被淘汰的行往上翻时会重新加载。
     private async Task LoadNewerAsync()
     {
-        if (!_webViewReady || _loadingChunk) return;
-        if (_history.Count == 0 && _tailId is null) return;
+        if (!_webViewReady || _loadingChunk || (_history.Count == 0 && _tailId is null))
+        {
+            // Even an ignored manual request needs its acknowledgement, or
+            // the page cannot send a later request after loading finishes.
+            SendEdgeHandled();
+            return;
+        }
         _loadingChunk = true;
         try
         {
