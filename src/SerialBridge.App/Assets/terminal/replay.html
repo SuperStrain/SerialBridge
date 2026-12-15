@@ -435,19 +435,15 @@
     });
   };
 
-  // 原位重写最后一行（未完成尾行的后续内容重组）：宿主在行增长但尚未出现
-  // 新完整行时调用。
- 回到行首、[2K 清行、写新内容、[J 清掉旧内容
-  // 换行残留。宿主保证内容不含换行。
+  // 原位重写最后一行（未完成尾行的后续内容重组）：宿主保证内容不含换行。
   window.replaceLastB64 = function (b64, utcMs) {
-    ensureScrollback(3);   // 替换通常不增加行数，但保险
+    ensureScrollback(3);
     if (Array.isArray(utcMs) && utcMs.length) {
       if (lineTimes.length) lineTimes[lineTimes.length - 1] = utcMs[0];
       else lineTimes = [utcMs[0]];
     }
     const text = decodeB64(b64);
-    term.write('
-[2K' + text + '[J', () => {
+    term.write('\r\x1b[2K' + text + '\x1b[J', () => {
       refreshFind(false);
       postViewportTime(true);
     });
@@ -485,22 +481,6 @@
   }
 
   window.chrome.webview.postMessage({ type: 'ready' });
-  // TEMP DIAGNOSTIC (removed after testing)
-  window.getReplayDiagnostic = function() {
-    var v = term.buffer.active;
-    var first = v.getLine(0);
-    var last = v.getLine(v.length - 1);
-    return JSON.stringify({
-      physLines: v.length,
-      scrollback: term.options.scrollback,
-      cols: term.cols,
-      logicalLines: lineTimes ? lineTimes.length : 0,
-      firstLine: first ? first.translateToString(true).substring(0, 80) : '',
-      lastLine: last ? last.translateToString(true).substring(0, 80) : '',
-      viewportY: v.viewportY,
-      cursorY: v.cursorY ? v.cursorY : 0
-    });
-  };
 </script>
 </body>
 </html>
