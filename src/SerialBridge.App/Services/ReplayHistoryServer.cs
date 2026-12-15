@@ -583,13 +583,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     // Delay emission by the requested leading context so overlapping hit
     // windows are merged without returning a line twice, including across pages.
     private static IEnumerable<SearchRow> SelectContext(IEnumerable<ReplayQuery.Line> source,
-        Func<string, bool> match, int before, int after)
+        Func<string, CancellationToken, bool> match, int before, int after, CancellationToken ct)
     {
         var pending = new Queue<(SearchRow Row, bool Covered)>();
         int trailing = 0;
         foreach (var line in source)
         {
-            bool hit = match(line.Text);
+            ct.ThrowIfCancellationRequested();
+            bool hit = match(line.Text, ct);
+            ct.ThrowIfCancellationRequested();
             bool covered = hit || trailing > 0;
             if (trailing > 0) trailing--;
             if (hit)
@@ -598,6 +600,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 int count = pending.Count;
                 for (int i = 0; i < count; i++)
                 {
+                    ct.ThrowIfCancellationRequested();
                     var prior = pending.Dequeue();
                     pending.Enqueue((prior.Row, true));
                 }
@@ -605,12 +608,14 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             pending.Enqueue((new SearchRow(line, hit), covered));
             while (pending.Count > before)
             {
+                ct.ThrowIfCancellationRequested();
                 var entry = pending.Dequeue();
                 yield return entry.Row with { Emit = entry.Covered };
             }
         }
         while (pending.Count > 0)
         {
+            ct.ThrowIfCancellationRequested();
             var entry = pending.Dequeue();
             yield return entry.Row with { Emit = entry.Covered };
         }
@@ -654,9 +659,9 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
     }
 
     private static IEnumerable<SearchRow> OrderedRows(IEnumerable<ReplayQuery.Line> source,
-        Func<string, bool> match, int before, int after, bool descending, CancellationToken ct)
+        Func<string, CancellationToken, bool> match, int before, int after, bool descending, CancellationToken ct)
     {
-        var selected = SelectContext(source, match, before, after);
+        var selected = SelectContext(source, match, before, after, ct);
         return descending ? ReverseRows(selected, ct) : selected;
     }
 
@@ -673,7 +678,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id),
             filters = signatureKeys.Select(k => q[k]).ToArray()
         });
-        Func<string, bool> match = _ => true;
+        Func<string, CancellationToken, bool> match = (_, _) => true;
         if (path.EndsWith("/search"))
         {
             var terms = q["keywords"] is string keys
@@ -689,8 +694,19 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             var negative = excludes.Select(t => BuildKeywordMatch(t, regex, sensitive)).ToArray();
             if (positive.Concat(negative).Any(m => m is null))
             { await json(new { error = "invalid_regex" }, 400); return; }
-            match = text => (q["operator"] == "and" ? positive.All(m => m!(text)) : positive.Any(m => m!(text))) &&
-                !negative.Any(m => m!(text));
+            bool requireAll = q["operator"] == "and";
+            match = (text, ct) =>
+            {
+                bool Matches(Func<string, bool>? predicate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    bool result = predicate!(text);
+                    ct.ThrowIfCancellationRequested();
+                    return result;
+                }
+                return (requireAll ? positive.All(Matches) : positive.Any(Matches)) &&
+                    !negative.Any(Matches);
+            };
         }
 
         int before = int.TryParse(q["before_lines"], out var beforeCount) ? Math.Clamp(beforeCount, 0, 100) : 0;
@@ -743,10 +759,9 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         string? reason = null, next = null;
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         using var clientRegistration = clientToken.Register(cursor.Lifetime.Cancel);
-        // Initial reverse preparation can spend the entire deadline without
-        // yielding a row. Cancel the iterator rather than return a false EOF.
-        if (descending && q["cursor"] is null && !countOnly)
-            cursor.Lifetime.CancelAfter(TimeSpan.FromSeconds(30));
+        // Forward context prefetch and reverse preparation can both spend the
+        // deadline inside MoveNext. Arm the timer for every page, never while idle.
+        cursor.Lifetime.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
             while (true)
@@ -757,8 +772,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 {
                     if (!cursor.Reader.MoveNext()) break;
                     cursor.Pending = cursor.Reader.Current;
-                    if (descending) cursor.Lifetime.CancelAfter(Timeout.InfiniteTimeSpan);
-                }
+                 }
                 var selected = cursor.Pending!;
                 var line = selected.Line;
                 if (!selected.Emit) { cursor.Pending = null; continue; }
@@ -788,7 +802,11 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             cursor.Dispose();
             throw;
         }
+        cursor.Lifetime.CancelAfter(Timeout.InfiniteTimeSpan);
         clientRegistration.Dispose();
+        // A cancelled iterator cannot be resumed safely; do not issue a cursor.
+        if (cursor.Lifetime.IsCancellationRequested && !clientToken.IsCancellationRequested)
+            reason ??= "query_timeout";
         if (clientToken.IsCancellationRequested)
         {
             cursor.Dispose();
@@ -871,6 +889,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         var rows = new List<ReplayQuery.Line>();
         string? reason = null;
         bool found = false;
+        int anchorIndex = -1;
         try
         {
             if (path.EndsWith("/tail"))
@@ -900,6 +919,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                         ct.ThrowIfCancellationRequested();
                         rows.Clear();
                         found = false;
+                        anchorIndex = -1;
                         var preceding = new Queue<ReplayQuery.Line>();
                         long scanStart = start;
                         if (id is null)
@@ -918,6 +938,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                                 {
                                     found = true;
                                     rows.AddRange(preceding);
+                                    anchorIndex = rows.Count;
                                     rows.Add(line);
                                     if (after == 0) break;
                                 }
@@ -948,14 +969,58 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         int maxBytes = int.TryParse(q["max_bytes"], out var cap) ? Math.Clamp(cap, 4096, MaxResponseBytes) : MaxResponseBytes;
         var records = new List<object>();
         int bytes = 0;
-        foreach (var line in rows)
+        if (found && anchorIndex >= 0)
         {
-            var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete, text = line.Text };
-            int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
-            if (records.Count >= budget || bytes + size > maxBytes - 2048)
-            { reason ??= "response_limit"; break; }
-            records.Add(row);
-            bytes += size;
+            // Reserve the anchor first, then admit contiguous nearest context
+            // on each side. Return the selected window in chronological order.
+            var selected = new SortedDictionary<int, object>();
+            bool TryAdd(int index)
+            {
+                var line = rows[index];
+                var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete, text = line.Text };
+                int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
+                if (selected.Count >= budget || bytes + size > maxBytes - 2048) return false;
+                selected.Add(index, row);
+                bytes += size;
+                return true;
+            }
+            if (!TryAdd(anchorIndex))
+            {
+                // A zero record budget or an oversized anchor cannot be
+                // satisfied without violating the caller's explicit limits.
+                reason ??= budget == 0 ? "response_limit" : "record_too_large";
+            }
+            else
+            {
+                int left = anchorIndex - 1, right = anchorIndex + 1;
+                while (selected.Count < budget && (left >= 0 || right < rows.Count))
+                {
+                    if (left >= 0)
+                    {
+                        if (TryAdd(left)) left--;
+                        else left = -1;
+                    }
+                    if (right < rows.Count)
+                    {
+                        if (TryAdd(right)) right++;
+                        else right = rows.Count;
+                    }
+                }
+                if (selected.Count < rows.Count) reason ??= "response_limit";
+            }
+            records.AddRange(selected.Values);
+        }
+        else
+        {
+            foreach (var line in rows)
+            {
+                var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete, text = line.Text };
+                int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
+                if (records.Count >= budget || bytes + size > maxBytes - 2048)
+                { reason ??= "response_limit"; break; }
+                records.Add(row);
+                bytes += size;
+            }
         }
         await json(new
         {
