@@ -634,19 +634,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         if (ask != MessageBoxResult.Yes) return;
         try
         {
-            bool fullyCleared = false;
-            await Task.Run(() =>
-            {
-                var store = _mapping.Capture?.ReplayStore;
-                if (store is not null)
-                {
-                    fullyCleared = store.Reset();   // 映射运行中：直接重置活跃存储，记录不中断
-                    return;
-                }
-                var dir = _mapping.Config.DataLog.ReplayDirectory(_mapping.Config.Id);
-                using var temp = new ReplaySegmentStore(dir, recover: false);
-                fullyCleared = temp.Reset();
-            });
+            var fullyCleared = await Task.Run(() => ReplayQuery.Reset(_mapping));
             if (!fullyCleared)
             {
                 // 部分文件被外部句柄占用，删除失败：文件和索引保持一致，
