@@ -19,6 +19,9 @@ public sealed class ReplaySegmentStore : IDisposable
     private Guid _id;
     private long _first, _last;
     private bool _disposed;
+    // A failed append/flush must never be followed by another append to the same tail.
+    private Guid? _faultedSegment;
+    private long? _faultedRecordStart;
 
     public sealed record Record(long UtcMs, byte Direction, byte[] Data)
     {
@@ -64,31 +67,88 @@ public sealed class ReplaySegmentStore : IDisposable
                 !Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id))
                 continue;
             if (ext == ".seg" && seen.Contains(id)) continue;
-            long first = long.MaxValue, last = long.MinValue, valid = 0;
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
-            using (var reader = new BinaryReader(stream))
-            {
-                while (TryRead(reader, out var record))
-                {
-                    first = Math.Min(first, record!.UtcMs);
-                    last = Math.Max(last, record.UtcMs);
-                    valid = stream.Position;
-                }
-                if (stream.Length != valid)
-                {
-                    _index.MarkMissing();
-                    stream.SetLength(valid);
-                }
-            }
-            if (valid == 0)
-            {
-                File.Delete(path);
-                _index.Remove(id);
-                continue;
-            }
-            if (ext == ".pending") File.Move(path, FilePath(id, ".seg"));
-            _index.Upsert(new ReplaySegmentIndex.Segment(id, first, last, valid));
+            RecoverSegment(path, id);
         }
+    }
+
+    // Shared by startup recovery and in-process write fault recovery. A failed
+    // record may have reached disk even if Write threw: never retain bytes past
+    // its known starting offset.
+    private void RecoverSegment(string path, Guid id, long? failedRecordStart = null)
+    {
+        long first = long.MaxValue, last = long.MinValue, valid = 0;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite,
+                   FileShare.Read | FileShare.Delete))
+        using (var reader = new BinaryReader(stream))
+        {
+            if (failedRecordStart is long boundary && stream.Length > boundary)
+            {
+                _index.MarkMissing();
+                stream.SetLength(boundary);
+            }
+            while (TryRead(reader, out var record))
+            {
+                first = Math.Min(first, record!.UtcMs);
+                last = Math.Max(last, record.UtcMs);
+                valid = stream.Position;
+            }
+            if (stream.Length != valid)
+            {
+                _index.MarkMissing();
+                stream.SetLength(valid);
+            }
+            stream.Flush(flushToDisk: true);
+        }
+        if (valid == 0)
+        {
+            File.Delete(path);
+            _index.Remove(id);
+            return;
+        }
+        if (Path.GetExtension(path) == ".pending") File.Move(path, FilePath(id, ".seg"));
+        _index.Upsert(new ReplaySegmentIndex.Segment(id, first, last, valid));
+    }
+
+    // Detach the failed writer before attempting to close it. Dispose itself may
+    // flush buffered bytes and throw. Keep the recovery marker even if closing
+    // fails, so no later append can bypass tail repair.
+    private void AbandonActiveSegment(long? failedRecordStart = null)
+    {
+        _faultedSegment = _id;
+        _faultedRecordStart = failedRecordStart;
+        var writer = _writer;
+        var stream = _stream;
+        _writer = null;
+        _stream = null;
+        try { writer?.Dispose(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogX.Warn("回溯故障分段关闭失败：" + ex.Message);
+        }
+        finally
+        {
+            try { stream?.Dispose(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogX.Warn("回溯故障分段句柄关闭失败：" + ex.Message);
+            }
+        }
+    }
+
+    private void RepairFaultedSegment()
+    {
+        if (_faultedSegment is not Guid id) return;
+        // Invalidate snapshots before changing a previously published segment.
+        // Retain the marker until repair AND indexing succeed.
+        _index.MarkMissing();
+        var sealedPath = FilePath(id, ".seg");
+        var pendingPath = FilePath(id, ".pending");
+        var path = File.Exists(sealedPath) ? sealedPath : pendingPath;
+        RecoverSegment(path, id, _faultedRecordStart);
+        _faultedSegment = null;
+        _faultedRecordStart = null;
+        _id = Guid.Empty;
+        _first = _last = 0;
     }
 
     private static bool TryRead(BinaryReader reader, out Record? record)
@@ -111,6 +171,7 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            RepairFaultedSegment();
             // 零字节也是通信事实（如仅收到线路状态），必须原样保留一条记录
             do
             {
@@ -125,10 +186,19 @@ public sealed class ReplaySegmentStore : IDisposable
                     _writer = new BinaryWriter(_stream);
                     _first = _last = utcMs;
                 }
-                _writer!.Write(utcMs);
-                _writer.Write(direction);
-                _writer.Write(count);
-                _writer.Write(data[..count]);
+                var recordStart = _stream!.Position;
+                try
+                {
+                    _writer!.Write(utcMs);
+                    _writer.Write(direction);
+                    _writer.Write(count);
+                    _writer.Write(data[..count]);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    AbandonActiveSegment(recordStart);
+                    throw;
+                }
                 _first = Math.Min(_first, utcMs);
                 _last = Math.Max(_last, utcMs);
                 data = data[count..];
@@ -141,6 +211,7 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            RepairFaultedSegment();
             Seal(flushToDisk: true);
         }
     }
@@ -152,7 +223,8 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _stream?.Flush(flushToDisk: false);
+            RepairFaultedSegment();
+            FlushActiveBuffer();
         }
     }
 
@@ -165,9 +237,20 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            RepairFaultedSegment();
             if (_stream is null) return;
-            _stream.Flush(flushToDisk: false);
+            FlushActiveBuffer();
             _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, _stream.Position));
+        }
+    }
+
+    private void FlushActiveBuffer()
+    {
+        try { _stream?.Flush(flushToDisk: false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AbandonActiveSegment();
+            throw;
         }
     }
 
@@ -175,15 +258,20 @@ public sealed class ReplaySegmentStore : IDisposable
     {
         if (_stream == null) return;
         var size = _stream.Position;
-        try { _stream.Flush(flushToDisk); }
-        finally
+        try
         {
+            _stream.Flush(flushToDisk);
             _writer?.Dispose();
             _writer = null;
             _stream = null;
+            File.Move(FilePath(_id, ".pending"), FilePath(_id, ".seg"));
+            _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, size));
         }
-        File.Move(FilePath(_id, ".pending"), FilePath(_id, ".seg"));
-        _index.Upsert(new ReplaySegmentIndex.Segment(_id, _first, _last, size));
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            AbandonActiveSegment();
+            throw;
+        }
     }
 
     public sealed record Snapshot(IReadOnlyList<ReplaySegmentIndex.Segment> Segments,
@@ -519,6 +607,12 @@ public sealed class ReplaySegmentStore : IDisposable
                         _index.Remove(entry.Id, evicted: false);
                 }
             }
+            if (_faultedSegment is Guid faulted && !failed.Any(path =>
+                    string.Equals(Path.GetFileNameWithoutExtension(path), faulted.ToString("N"), StringComparison.OrdinalIgnoreCase)))
+            {
+                _faultedSegment = null;
+                _faultedRecordStart = null;
+            }
             _id = Guid.Empty;
             _first = _last = 0;
             HasEvicted = failed.Count > 0 ? HasEvicted : false;
@@ -531,7 +625,11 @@ public sealed class ReplaySegmentStore : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            try { Seal(flushToDisk: true); }
+            try
+            {
+                RepairFaultedSegment();
+                Seal(flushToDisk: true);
+            }
             finally { _disposed = true; }
         }
     }
