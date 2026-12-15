@@ -297,17 +297,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             ? $"已加载达 {MaxHistoryLines:N0} 行上限（上下续滚自动滑窗，全文可导出）" : "";
         StatusText.Text = string.Join("   ",
             new[] { state, position, range, cap }.Where(p => p.Length > 0));
-        // TEMP DIAGNOSTIC (remove after testing)
-        try
-        {
-            var bufInfo = _mapping.Capture?.ReplayStore is not null
-                ? $"store: {_history.Count} logical / store rev OK"
-                : $"window: {_history.Count} logical rows, head={_headId?.Substring(0, Math.Min(8, _headId?.Length ?? 0))}, tail={_tailId?.Substring(0, Math.Min(8, _tailId?.Length ?? 0))}, pending={_tailPending}";
-            StatusText.ToolTip = StatusText.Text + "
-[DIAG] " + bufInfo;
-        }
-        catch { }
-        // END TEMP DIAGNOSTIC
+        StatusText.ToolTip = StatusText.Text;
     }
 
     // 面向用户的无记录区间提示：设备短暂静默（数十秒到几分钟）很常见，逐条罗列
@@ -452,8 +442,10 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 if (_history.Count >= MaxHistoryLines)
                 {
                     // GUI 滑窗裁剪（与底层容量淘汰是两回事）：淘汰最旧的已加载行。
-                    // 尾部锚点仍在存储中，向下续读不受影响；头部锚点由 LoadOlder 处理。
+                    // 尾部锚点仍在存储中；头部锚点必须同步到裁剪后的首行。
                     _history.RemoveRange(0, Math.Min(ChunkLines, _history.Count));
+                    _headId = _history[0].RecordId;
+                    _headMs = _history[0].UtcMs;
                     _hasMoreOlder = true;   // 顶部行被滑出：向上翻页重新加载
                     await SendSetHistoryAsync(_history, "bottom");
                 }
