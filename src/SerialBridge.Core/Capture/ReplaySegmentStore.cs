@@ -144,7 +144,17 @@ public sealed class ReplaySegmentStore : IDisposable
         var sealedPath = FilePath(id, ".seg");
         var pendingPath = FilePath(id, ".pending");
         var path = File.Exists(sealedPath) ? sealedPath : pendingPath;
-        RecoverSegment(path, id, _faultedRecordStart);
+        try
+        {
+            RecoverSegment(path, id, _faultedRecordStart);
+        }
+        catch (FileNotFoundException) when (Directory.Exists(_directory) &&
+                   !File.Exists(sealedPath) && !File.Exists(pendingPath))
+        {
+            // A previous repair may have deleted an empty segment before its
+            // index update failed. Allow that recovery to finish on retry.
+            _index.Remove(id);
+        }
         _faultedSegment = null;
         _faultedRecordStart = null;
         _id = Guid.Empty;
