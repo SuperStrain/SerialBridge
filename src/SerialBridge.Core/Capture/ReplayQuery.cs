@@ -33,13 +33,16 @@ public static class ReplayQuery
 
     // The mapping lifecycle gate covers stopped-store recovery and capture
     // publication. A capture with no published ReplayStore may still be
-    // initializing (or stopping); in that case only open a read-only view.
+    // initializing (or stopping); browsing shares its initializer, while
+    // HTTP queries only open a read-only view.
     private static ReplaySegmentStore? Open(MappingRuntime mapping, out bool owned, bool readOnly = false)
     {
         lock (mapping.ReplayLifecycleGate)
         {
             var capture = mapping.Capture;
-            var active = capture?.ReplayStore;
+            var active = capture is { WriterCompleted: false }
+                ? (readOnly ? capture.ReplayStore : capture.OpenReplayForBrowsing())
+                : null;
             owned = active is null;
             if (active is not null) return active;
             var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
