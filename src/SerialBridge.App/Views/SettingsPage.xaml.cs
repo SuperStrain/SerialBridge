@@ -128,8 +128,19 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
             return "未运行：" + blocked + "（调整端口后重启应用生效）";
         if (AppServices.HistoryServerBindError is { } error)
             return "未运行：" + error + "（解除占用后重启应用生效）";
-        if (AppServices.HistoryServerBound)
-            return $"运行中（实际监听 {ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote)}:{AppServices.Settings.General.ReplayApiPort}）";
+        if (AppServices.HistoryActualPort is { } actualPort)
+        {
+            var actualIp = ListenEndpoints.HistoryBindIp(AppServices.HistoryActualRemote == true);
+            var running = $"运行中（实际监听 {actualIp}:{actualPort}）";
+            // 待生效配置与实际运行端点不同时提示用户
+            if (AppServices.Settings.General.ReplayApiPort != actualPort ||
+                AppServices.Settings.General.ReplayApiRemote != AppServices.HistoryActualRemote)
+            {
+                var pendingIp = ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote);
+                running += $"；已修改为 {pendingIp}:{AppServices.Settings.General.ReplayApiPort}，重启后生效";
+            }
+            return running;
+        }
         return "启动中…";
     }
 
@@ -248,6 +259,7 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
             if (_general.ReplayApiPort != port)
             {
                 // 历史端口与已保存的串口映射冲突时拒绝修改（原有映射端点优先）。
+                var pendingIp = ListenEndpoints.HistoryBindIp(_general.ReplayApiRemote);
                 var conflict = ListenEndpoints.FindHistoryConflict(AppServices.Settings.Mappings, port, _general.ReplayApiRemote);
                 if (conflict is not null)
                 {

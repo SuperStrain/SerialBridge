@@ -38,6 +38,10 @@ public static class AppServices
     public static bool HistoryServerBound => _historyServer?.IsBound == true;
     /// <summary>历史服务绑定最终失败的原因（重试耗尽；null = 未失败）。</summary>
     public static string? HistoryServerBindError => _historyServer?.BindError;
+    /// <summary>历史服务实际运行端口（构造时使用的值，区别于设置中可能尚未生效的待生效端口）。</summary>
+    public static int? HistoryActualPort { get; private set; }
+    /// <summary>历史服务实际远程访问设置（同上，区别于待生效配置）。</summary>
+    public static bool? HistoryActualRemote { get; private set; }
 
     public static AppSettings Settings { get; private set; } = new();
     public static ConfigStore ConfigStore { get; private set; } = new();
@@ -107,6 +111,8 @@ public static class AppServices
                 HistoryBlockedMappingId = null;
                 _historyServer = new ReplayHistoryServer(Settings.General.ReplayApiPort, Settings.General.ReplayApiToken,
                     Settings.General.ReplayApiRemote);
+                HistoryActualPort = Settings.General.ReplayApiPort;
+                HistoryActualRemote = Settings.General.ReplayApiRemote;
                 _historyServer.Start();
             }
         }

@@ -157,13 +157,21 @@ public partial class MappingEditViewModel : ObservableObject
         if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 64 or > 102400)
             return Fail("容量上限应在 64 – 102400 MB 之间。");
 
-        // 历史日志 API 端点冲突：阻止配置出与历史服务冲突的监听端口。
-        // 升级场景下因冲突而未启动历史服务时，持有该端点的原有映射保持优先权，
-        // 可正常编辑保存；其余映射（含新增）一律阻止并提示调整端口。
-        var historyIp = ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote);
-        if (ListenEndpoints.Conflicts(ListenIp, port, historyIp, AppServices.Settings.General.ReplayApiPort)
+        // 历史日志 API 端点冲突：同时检查实际运行端点与待生效配置（两者可能不同，
+        // 因为端口/远程访问修改需重启才生效）。升级场景下持有优先权的原有映射放行。
+        // 1) 实际运行端点：服务正在监听的端口，立即冲突
+        if (AppServices.HistoryActualPort is { } actualPort)
+        {
+            var actualIp = ListenEndpoints.HistoryBindIp(AppServices.HistoryActualRemote == true);
+            if (ListenEndpoints.Conflicts(ListenIp, port, actualIp, actualPort))
+                return Fail($"TCP 端口 {port} 与正在运行的历史日志服务端口 {actualPort} 冲突。" +
+                    "请改用其他端口，或重启应用使新端口生效后再试。");
+        }
+        // 2) 待生效配置：重启后才会生效的历史端口
+        var pendingIp = ListenEndpoints.HistoryBindIp(AppServices.Settings.General.ReplayApiRemote);
+        if (ListenEndpoints.Conflicts(ListenIp, port, pendingIp, AppServices.Settings.General.ReplayApiPort)
             && AppServices.HistoryBlockedMappingId != OriginalId)
-            return Fail($"TCP 端口 {port} 已被历史日志 API（日志回溯）使用，请改用其他端口。");
+            return Fail($"TCP 端口 {port} 与历史日志 API 待生效端口 {AppServices.Settings.General.ReplayApiPort} 冲突（重启后生效），请改用其他端口。");
 
         return new MappingConfig
         {
