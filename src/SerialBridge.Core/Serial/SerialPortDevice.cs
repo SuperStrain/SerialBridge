@@ -100,7 +100,7 @@ public sealed class SerialPortDevice : IAsyncDisposable
         try
         {
             var buffer = data.ToArray();
-            // 与读路径一致：同步 Write 由线程池执行，WriteTimeout 兜底防永久阻塞
+            // 同步 Write 由线程池执行，WriteTimeout 兜底防永久阻塞
             await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -142,8 +142,11 @@ public sealed class SerialPortDevice : IAsyncDisposable
                 opened = true;
                 SetState(SerialState.Open, null);
 
-                await ReadLoopAsync(handle.Stream, ct);
-                // ReadLoop 正常返回 = 收到取消
+                // 同步读会持续阻塞。每次打开只启动一个专用读线程，避免多路串口
+                // 占满线程池，阻塞写队列和 TCP 转发。等读循环退出后再释放句柄。
+                var stream = handle.Stream;
+                await Task.Factory.StartNew(() => ReadLoop(stream, ct), ct,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
                 break;
             }
             catch (PortOpenException pex)
@@ -178,21 +181,19 @@ public sealed class SerialPortDevice : IAsyncDisposable
         }
     }
 
-    private async Task ReadLoopAsync(Stream stream, CancellationToken ct)
+    private void ReadLoop(Stream stream, CancellationToken ct)
     {
         var buffer = new byte[8192];
-        while (true)
+        while (!ct.IsCancellationRequested)
         {
             int n;
             try
             {
-                // 同步 Read 由线程池执行：SerialPort.Read 按 ReadTimeout 抛 TimeoutException，
-                // 是稳定可控的读方式（BaseStream.ReadAsync 在超时时抛 IOException 而非超时异常）
-                n = await Task.Run(() => stream.Read(buffer, 0, buffer.Length), CancellationToken.None);
+                // SerialPort.Read 按 ReadTimeout 抛 TimeoutException，可定期检查取消。
+                n = stream.Read(buffer, 0, buffer.Length);
             }
             catch (TimeoutException)
             {
-                ct.ThrowIfCancellationRequested();
                 continue;
             }
             catch (IOException ex)
