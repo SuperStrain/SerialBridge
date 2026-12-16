@@ -110,8 +110,11 @@
                     </TextBlock>
                     <ui:Button x:Name="ToggleCommandBarButton" Content="快捷命令 / 宏" Click="OnCommandsClick" Margin="0,0,8,0"
                                ToolTip="显示/隐藏底部快捷命令栏（编辑请点击栏内「编辑」）" />
+                    <ui:Button x:Name="OpenHistoryButton" Content="查看完整历史" Click="OnOpenHistory"
+                               Visibility="Collapsed" Margin="0,0,8,0"
+                               ToolTip="打开当前串口映射的日志回溯窗口，查看已保存的历史记录" />
                     <ui:Button Content="搜索" Click="OnFindText" Margin="0,0,8,0"
-                               ToolTip="搜索终端历史输出（Ctrl+F）" />
+                               ToolTip="搜索当前终端缓冲区（Ctrl+F）" />
                     <ui:Button Content="清屏" Click="OnClearScreen"
                                ToolTip="清除终端显示（不影响设备）" />
                 </StackPanel>

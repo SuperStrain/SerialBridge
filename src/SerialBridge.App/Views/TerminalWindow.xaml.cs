@@ -111,6 +111,7 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         _session = session;
         _viewModel = new TerminalViewModel(session);
         DataContext = _viewModel;
+        if (session is LocalTerminalSession) OpenHistoryButton.Visibility = Visibility.Visible;
         _flushTimer.Tick += (_, _) => FlushOutput(flush: true);
         _statusTimer.Tick += (_, _) =>
         {
@@ -434,7 +435,21 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         _ = Web.ExecuteScriptAsync("window.focusTerm()");
     }
 
-    // JS 按键 → 串口
+    private void OnOpenHistory(object sender, RoutedEventArgs e)
+    {
+        if (_lifetime.IsClosing || _session is not LocalTerminalSession) return;
+        // 终端可以在删除映射后继续打开，点击时确认映射仍存在。
+        var mapping = AppServices.Manager.Mappings.FirstOrDefault(m => m.Config.Id == _session.Id);
+        if (mapping is null)
+        {
+            OpenHistoryButton.Visibility = Visibility.Collapsed;
+            MessageBox.Show(this, "该串口映射已删除，无法打开日志回溯。", "查看完整历史",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        ReplayWindow.OpenFor(mapping);
+    }
+
     private void OnFindText(object sender, RoutedEventArgs e)
     {
         if (_ready && !_lifetime.IsClosing)
