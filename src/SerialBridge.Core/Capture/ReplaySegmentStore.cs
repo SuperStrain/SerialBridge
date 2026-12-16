@@ -303,9 +303,29 @@ public sealed class ReplaySegmentStore : IDisposable
     // open only one segment at a time and fail if the manifest is invalidated,
     // rather than pinning every file against disk reclamation between pages.
     public IEnumerable<Record> Read(long startUtcMs, long endUtcMs, CancellationToken ct = default, bool strict = false, Snapshot? snapshot = null)
+        => ReadCore(startUtcMs, endUtcMs, ct, strict, snapshot, null);
+
+    // GUI 反查页起点：分段从新到旧，段内仍按原始记录顺序读，供统计行边界。
+    internal IEnumerable<Record> ReadFromLastSegment(Snapshot snapshot, int last, long endUtcMs, CancellationToken ct)
+    {
+        IEnumerable<ReplaySegmentIndex.Segment> Backwards()
+        {
+            for (int i = last; i >= 0; i--) yield return snapshot.Segments[i];
+        }
+        return ReadCore(long.MinValue, endUtcMs, ct, false, snapshot, Backwards());
+    }
+
+    internal IEnumerable<Record> ReadFrom(Snapshot snapshot, int segmentIndex, long fileOffset, CancellationToken ct)
+    {
+        return ReadCore(long.MinValue, long.MaxValue, ct, false, snapshot,
+            snapshot.Segments.Skip(segmentIndex), fileOffset);
+    }
+
+    private IEnumerable<Record> ReadCore(long startUtcMs, long endUtcMs, CancellationToken ct,
+        bool strict, Snapshot? snapshot, IEnumerable<ReplaySegmentIndex.Segment>? selected, long fileOffset = 0)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
-        IReadOnlyList<ReplaySegmentIndex.Segment> manifest;
+        IEnumerable<ReplaySegmentIndex.Segment> manifest;
         long revision;
         lock (_gate)
         {
@@ -318,8 +338,11 @@ public sealed class ReplaySegmentStore : IDisposable
             }
             else
             {
-                manifest = snapshot.Segments.Where(x => x.FirstUtcMs <= endUtcMs && x.LastUtcMs >= startUtcMs).ToArray();
+                // 分页常常只消费前几个分段，不为每一页复制剩余的整个清单。
+                manifest = selected ?? snapshot.Segments.Where(x => x.FirstUtcMs <= endUtcMs && x.LastUtcMs >= startUtcMs);
                 revision = snapshot.Revision;
+                if (!strict && _index.Revision != revision)
+                    throw new IOException("Replay snapshot invalidated");
             }
         }
         foreach (var segment in manifest)
@@ -347,8 +370,8 @@ public sealed class ReplaySegmentStore : IDisposable
                         handle = new FileStream(FilePath(segment.Id, ".pending"), FileMode.Open, FileAccess.Read,
                             FileShare.Read | FileShare.Write | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
                     }
-                    catch (FileNotFoundException) when (!strict) { }
-                    catch (DirectoryNotFoundException) when (!strict) { }
+                    catch (FileNotFoundException) when (!strict && snapshot is null) { }
+                    catch (DirectoryNotFoundException) when (!strict && snapshot is null) { }
                 }
             }
             if (handle is null) continue;
@@ -357,15 +380,22 @@ public sealed class ReplaySegmentStore : IDisposable
             {
                 // 分段只追加：文件比清单记录长是正常的（快照后又写入了新记录），
                 // 只按快照时的字节范围读取——该范围内内容不变；变短才是损坏。
-                if (strict && handle.Length < segment.SizeBytes)
+                var bounded = strict || snapshot is not null;
+                if (bounded && handle.Length < segment.SizeBytes)
                     throw new IOException("Replay snapshot segment size changed");
-                var limit = strict ? Math.Min(handle.Length, segment.SizeBytes) : handle.Length;
+                var limit = bounded ? segment.SizeBytes : handle.Length;
+                if (fileOffset != 0)
+                {
+                    if (fileOffset < 0 || fileOffset >= limit) throw new IOException("Invalid replay offset");
+                    handle.Position = fileOffset;
+                    fileOffset = 0;
+                }
                 while (handle.Position < limit)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (!TryRead(reader, out var record))
                     {
-                        if (strict) throw new IOException("Replay snapshot segment is corrupt");
+                        if (bounded) throw new IOException("Replay snapshot segment is corrupt");
                         break;
                     }
                     if (record!.UtcMs >= startUtcMs && record.UtcMs <= endUtcMs)

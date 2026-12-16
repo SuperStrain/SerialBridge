@@ -127,10 +127,21 @@ public static class ReplayQuery
 
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
         CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null,
-        bool startMidLine = false)
+        bool startMidLine = false) =>
+        ReadCore(mapping, start, end, ct, onRawRecord, strict, snapshot, startMidLine);
+
+    internal static IEnumerable<Line> ReadIndexed(MappingRuntime mapping, Range range,
+        ReplayLineIndex.Point point, CancellationToken ct, ReplayLineIndex.Builder? builder = null) =>
+        ReadCore(mapping, long.MinValue, long.MaxValue, ct, null, false, range.Snapshot,
+            point.Row != 0, point, builder);
+
+    private static IEnumerable<Line> ReadCore(MappingRuntime mapping, long start, long end,
+        CancellationToken ct, Action<long, int>? onRawRecord, bool strict, ReplaySegmentStore.Snapshot? snapshot,
+        bool startMidLine, ReplayLineIndex.Point? point = null, ReplayLineIndex.Builder? builder = null)
     {
         if (end < start) yield break;
-        var store = Open(mapping, out var owned, readOnly: strict);
+        // 已捕获的分段清单无需再次恢复存储、发布活动段或查询索引。
+        var store = Open(mapping, out var owned, readOnly: strict || snapshot is not null);
         if (store is null) yield break;
         var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
@@ -146,6 +157,7 @@ public static class ReplayQuery
         }
         var decoder = encoding.GetDecoder();
         var line = new StringBuilder();
+        int length = 0;
         long time = 0;
         string recordId = "";
         // startMidLine：起点位于一条已知未完成尾行的中间（GUI 向下续读）。
@@ -155,47 +167,79 @@ public static class ReplayQuery
         bool splitLine = false;
         try
         {
-            foreach (var record in store.Read(start, end, ct, strict))
+            var records = point is null
+                ? store.Read(start, end, ct, snapshot: snapshot)
+                : store.ReadFrom(snapshot!, point.Segment, point.Offset, ct);
+            foreach (var record in records)
             {
                 onRawRecord?.Invoke(record.UtcMs, record.Data.Length);
                 if (config.Format == DataLogFormat.Hex)
                 {
-                    yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
+                    if (builder is not null) builder.CountHex(record);
+                    else yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
                         Convert.ToHexString(record.Data)) { RecordId = $"{record.SegmentId:N}:{record.FileOffset}:0" };
                     continue;
                 }
                 if (record.Direction != 0) continue;
-                var chars = new char[encoding.GetMaxCharCount(record.Data.Length)];
-                int count = decoder.GetChars(record.Data, 0, record.Data.Length, chars, 0, false);
+                // 检查点总在 LF 后。跳过同一记录中已读的字节，仍保留原字符偏移；
+                // 段首即使是跨记录的 UTF-8/GBK 续字节也不会改变 RecordId。
+                int byteStart = 0, charBase = 0, newlines = 0;
+                if (point is not null)
+                {
+                    charBase = point.CharOffset;
+                    newlines = point.Newlines;
+                    for (int n = 0; n < newlines; n++)
+                    {
+                        int lf = Array.IndexOf(record.Data, (byte)'\n', byteStart);
+                        if (lf < 0) throw new IOException("Invalid replay line checkpoint");
+                        byteStart = lf + 1;
+                    }
+                    point = null;
+                }
+                var chars = new char[encoding.GetMaxCharCount(record.Data.Length - byteStart)];
+                int count = decoder.GetChars(record.Data, byteStart, record.Data.Length - byteStart, chars, 0, false);
                 for (int i = 0; i < count; i++)
                 {
-                    if (line.Length == 0)
+                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                    if (length == 0 && builder is null)
                     {
                         time = record.UtcMs;
-                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{charBase + i}";
                     }
-                    if (chars[i] == '\n' || line.Length >= 16384)
+                    if (chars[i] == '\n' || length >= 16384)
                     {
-                        yield return new(time, line.ToString().TrimEnd('\r'))
+                        bool lf = chars[i] == '\n';
+                        if (lf) newlines++;
+                        if (builder is not null) builder.CountText(record, lf, newlines, charBase + i + 1);
+                        else yield return new(time, line.ToString().TrimEnd('\r'))
                         {
                             RecordId = recordId,
-                            Complete = chars[i] == '\n' && knownStart && !splitLine
+                            Complete = lf && knownStart && !splitLine
                         };
                         line.Clear();
-                        if (chars[i] == '\n')
+                        length = 0;
+                        if (lf)
                         {
                             knownStart = true;
                             splitLine = false;
                             continue;
                         }
                         splitLine = true;
-                        time = record.UtcMs;
-                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                        if (builder is null)
+                        {
+                            time = record.UtcMs;
+                            recordId = $"{record.SegmentId:N}:{record.FileOffset}:{charBase + i}";
+                        }
                     }
-                    line.Append(chars[i]);
+                    length++;
+                    if (builder is null) line.Append(chars[i]);
                 }
             }
-            if (line.Length > 0) yield return new(time, line.ToString()) { RecordId = recordId, Complete = false };
+            if (length > 0)
+            {
+                if (builder is not null) builder.CountTail();
+                else yield return new(time, line.ToString()) { RecordId = recordId, Complete = false };
+            }
         }
         finally { if (owned) store.Dispose(); }
     }
@@ -305,96 +349,117 @@ public static class ReplayQuery
     /// anchorId 为 null 时从有效历史起点读取（首次加载）。</summary>
     public static PagedLines ReadLinesAfter(MappingRuntime mapping, string? anchorId, long anchorMs,
         long end, int count, int anchorTextLength = int.MaxValue, bool anchorIncomplete = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Range? capturedRange = null)
     {
         if (count <= 0) return new PagedLines([], true, true, false);
-        var range = GetRange(mapping);
+        var range = capturedRange ?? GetRange(mapping);
         if (range.Earliest is not long earliest) return new PagedLines([], true, true, false);
         var start = anchorId is null ? earliest : Math.Max(earliest, anchorMs);
-        var lines = new List<Line>(count + 1);
+        var lines = new List<Line>(Math.Min(count, 4096));
         bool seen = anchorId is null;
-        bool stale = false;
-        bool exhausted = true;
-        var en = Read(mapping, start, end, ct, startMidLine: anchorIncomplete).GetEnumerator();
-        try
+        foreach (var line in Read(mapping, start, end, ct, snapshot: range.Snapshot, startMidLine: anchorIncomplete))
         {
-            while (en.MoveNext())
+            if (!seen)
             {
-                var line = en.Current;
-                if (!seen && !stale)
-                {
-                    if (line.RecordId == anchorId)
-                    {
-                        if (anchorIncomplete && line.Text.Length > anchorTextLength)
-                        {
-                            // 尾行已增长：该行是待原位替换的重组结果（其前的同毫秒行
-                            // 均已显示），清掉暂存前缀后从这行开始返回
-                            seen = true;
-                            lines.Clear();
-                        }
-                        else
-                        {
-                            seen = true;                                  // 锚点行原样重现：跳过
-                            lines.Clear();
-                            continue;
-                        }
-                    }
-                    else if (line.UtcMs > anchorMs) stale = true;         // 锚点已被淘汰：已扫过的行即有效数据
-                }
-                if (!seen && !stale) { lines.Add(line); continue; }       // 锚点前的行暂存（stale 时它们是有效数据）
-                lines.Add(line);
-                if (lines.Count > count) { lines.RemoveAt(lines.Count - 1); exhausted = false; break; }
+                if (line.UtcMs > anchorMs) break;
+                if (line.RecordId != anchorId) continue;
+                seen = true;
+                if (!anchorIncomplete || line.Text.Length <= anchorTextLength) continue;
             }
+            if (lines.Count == count) return new PagedLines(lines, true, false, false);
+            lines.Add(line);
         }
-        finally { en.Dispose(); }
-        var pendingTail = exhausted && lines.Count > 0 && !lines[^1].Complete;
-        return new PagedLines(lines, seen, exhausted, pendingTail);
+        if (!seen)
+        {
+            // 分段已淘汰，不能把新起点的行直接拼到旧窗口之后。
+            return ReadLinesAfter(mapping, null, 0, end, count, ct: ct, capturedRange: range)
+                with { AnchorFound = false };
+        }
+        return new PagedLines(lines, true, true, lines.Count > 0 && !lines[^1].Complete);
     }
 
-    /// <summary>读取记录位置锚点之前的最后 count 行（不含锚点行），供 GUI 向上翻页。
-    /// 同一毫秒内位于锚点之前的日志一并返回，不会因时间锚被整批跳过。锚点所在分段
-    /// 被容量淘汰时 AnchorFound=false，返回从当前有效历史起点起的行——调用方据此把
-    /// 窗口头部裁剪到有效起点。扫描窗从锚点前 1 分钟起成倍回扩，避免全库扫描。</summary>
+    /// <summary>从最后一个分段直接定位末页。Exhausted 表示本页已包含有效起点。</summary>
+    public static PagedLines ReadLatestPage(MappingRuntime mapping, int count, Range range,
+        CancellationToken ct = default) =>
+        ReadBackwardPage(mapping, null, range.Latest ?? 0, count, range, ct);
+
+    /// <summary>读取锚点之前的最后 count 行，不漏掉同一毫秒内的较早记录。</summary>
     public static PagedLines ReadLinesBefore(MappingRuntime mapping, string anchorId, long anchorMs,
-        int count, CancellationToken ct = default)
+        int count, CancellationToken ct = default, Range? capturedRange = null) =>
+        ReadBackwardPage(mapping, anchorId, anchorMs, count, capturedRange ?? GetRange(mapping), ct);
+
+    private static PagedLines ReadBackwardPage(MappingRuntime mapping, string? anchorId, long end,
+        int count, Range range, CancellationToken ct)
     {
-        if (count <= 0) return new PagedLines([], true, true, false);
-        var range = GetRange(mapping);
-        if (range.Earliest is not long earliest) return new PagedLines([], true, true, false);
-        long span = 60_000;
-        long scanStart = Math.Max(earliest, anchorMs - span);
-        while (true)
+        if (count <= 0 || range.Snapshot?.Segments is not { Count: > 0 } segments)
+            return new PagedLines([], true, true, false);
+
+        var last = segments.Count - 1;
+        long offset = long.MaxValue;
+        if (anchorId is not null)
         {
-            var pre = new List<Line>();
-            bool seen = false, overshot = false;
-            foreach (var line in Read(mapping, scanStart, anchorMs, ct))
+            var parts = anchorId.Split(':');
+            if (parts.Length == 3 && Guid.TryParse(parts[0], out var segmentId) &&
+                long.TryParse(parts[1], out offset))
+            {
+                while (last >= 0 && segments[last].Id != segmentId) last--;
+            }
+            else last = -1;
+        }
+
+        if (last >= 0)
+        {
+            var start = FindPageStart(mapping, range.Snapshot, last, offset, end, count, ct);
+            var page = new Queue<Line>(Math.Min(count, 4096));
+            bool seen = anchorId is null, truncated = false;
+            foreach (var line in Read(mapping, start, end, ct, snapshot: range.Snapshot))
             {
                 if (line.RecordId == anchorId) { seen = true; break; }
-                if (line.UtcMs > anchorMs) { overshot = true; break; }     // 锚点已被淘汰
-                pre.Add(line);
+                if (page.Count == count)
+                {
+                    page.Dequeue();
+                    truncated = true;
+                }
+                page.Enqueue(line);
             }
             if (seen)
             {
-                var from = Math.Max(0, pre.Count - count);
-                var page = pre.GetRange(from, pre.Count - from);
-                bool atStart = from == 0 && scanStart <= earliest;
-                return new PagedLines(page, true, atStart, false);
+                var lines = page.ToArray();
+                return new PagedLines(lines, true, !truncated,
+                    anchorId is null && lines.Length > 0 && !lines[^1].Complete);
             }
-            if (overshot || scanStart <= earliest)
-            {
-                // 锚点已被淘汰：重新定位——从有效历史起点返回前 count 行
-                var page = new List<Line>(count);
-                bool exhausted = true;
-                foreach (var line in Read(mapping, earliest, anchorMs, ct))
-                {
-                    if (page.Count >= count) { exhausted = false; break; }
-                    page.Add(line);
-                }
-                return new PagedLines(page, false, exhausted, false);
-            }
-            span = Math.Min(anchorMs - earliest, span * 4);
-            scanStart = Math.Max(earliest, anchorMs - span);
         }
+        return ReadLinesAfter(mapping, null, 0, range.Latest ?? end, count, ct: ct, capturedRange: range)
+            with { AnchorFound = false };
+    }
+
+    // 没有持久化行数索引。按分段从后往前统计换行符，凑齐一页后正向解码候选区间一次。
+    // UTF-8 和 GBK 的 LF 都是单字节。多取一个行边界，避免截断的段首成为翻页锚点。
+    private static long FindPageStart(MappingRuntime mapping, ReplaySegmentStore.Snapshot snapshot,
+        int last, long offset, long end, int count, CancellationToken ct)
+    {
+        var segments = snapshot.Segments;
+        if (last == 0) return segments[0].FirstUtcMs;
+        var store = Open(mapping, out var owned, readOnly: true)
+            ?? throw new IOException("Replay snapshot invalidated");
+        try
+        {
+            bool hex = mapping.Config.DataLog.Format == DataLogFormat.Hex;
+            int current = last;
+            long remaining = count;
+            foreach (var record in store.ReadFromLastSegment(snapshot, last, end, ct))
+            {
+                while (segments[current].Id != record.SegmentId) current--;
+                if (current == 0) break;
+                // 锚点所在记录内的行交给正向解码器，反查只计入它之前的完整记录。
+                if (current == last && record.FileOffset >= offset) continue;
+                if (hex) remaining--;
+                else if (record.Direction == 0) remaining -= record.Data.AsSpan().Count((byte)'\n');
+                if (remaining < 0) return segments[current].FirstUtcMs;
+            }
+            return segments[0].FirstUtcMs;
+        }
+        finally { if (owned) store.Dispose(); }
     }
 
     /// <summary>读取 anchor 之前（严格小于 anchor 毫秒）的最后 count 行，供窗口向上翻页。</summary>

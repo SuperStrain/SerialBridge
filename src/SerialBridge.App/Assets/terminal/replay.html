@@ -6,7 +6,19 @@
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: transparent; overflow: hidden; }
   #term { height: 100%; padding: 4px; box-sizing: border-box; }
-  /* 查找栏：与实时串口终端逐字一致 */
+  #rail { display: none; position: absolute; inset: 4px 0 4px auto; width: 16px;
+    background: #181825; z-index: 9; touch-action: none; user-select: none; }
+  .indexed #rail { display: block; }
+  .indexed #term { margin-right: 16px; }
+  .indexed .xterm-viewport::-webkit-scrollbar { width: 0; }
+  #thumb { position: absolute; left: 3px; width: 10px; border-radius: 5px; background: #626984; }
+  #thumb:hover, #rail.dragging #thumb { background: #89b4fa; }
+  #rail:focus-visible { outline: 1px solid #89b4fa; outline-offset: -1px; }
+  #preview { position: absolute; display: none; right: 22px; transform: translateY(-50%);
+    white-space: nowrap; background: #313244; color: #cdd6f4; padding: 5px 10px;
+    border-radius: 5px; font: 12px 'Segoe UI', sans-serif; box-shadow: 0 2px 8px #0006; }
+  .dragging #preview { display: block; }
+  #findBar #findRefresh.changed { color: #89b4fa; border-color: #89b4fa; }
   #findBar { position: absolute; z-index: 10; top: 10px; right: 20px; display: none;
     gap: 5px; align-items: center; padding: 7px; background: #28283c;
     color: #dcd7cf; border: 1px solid #585b70; border-radius: 7px;
@@ -26,8 +38,12 @@
 </head>
 <body>
 <div id="term"></div>
+<div id="rail" role="scrollbar" aria-controls="term" aria-label="全部日志" aria-orientation="vertical" aria-valuemin="1" tabindex="0">
+  <div id="thumb"></div><span id="preview"></span>
+</div>
 <div id="findBar" role="search" aria-label="搜索日志内容">
-  <input id="findText" type="search" placeholder="查找终端文本" aria-label="查找内容" />
+  <input id="findText" type="search" placeholder="搜索全部历史日志" aria-label="搜索全部历史日志" />
+  <button type="button" id="findRefresh" title="重新搜索全部日志" aria-label="重新搜索全部日志">↻</button>
   <span id="findCount" aria-live="polite">0/0</span>
   <button type="button" id="findPrev" title="上一个 (Shift+Enter)">↑</button>
   <button type="button" id="findNext" title="下一个 (Enter)">↓</button>
@@ -45,7 +61,7 @@
     convertEol: false,        // 历史文本由宿主统一转 \r\n
     // 10 倍余量（200000 物理行 ≈ 40MB）：宿主逻辑行上限 20000，
     // 长行折行比可达 10:1。ensureScrollback() 在每次写入前动态扩容，
-    // 超过 280000 时通知宿主裁剪窗口头部（缓冲压力消息），不会静默淘汰。
+    // 物理行溢出时随本次渲染回执通知宿主裁剪窗口。
     scrollback: 200000,
     allowProposedApi: true,
     theme: {
@@ -79,15 +95,6 @@
     matchDecorations = [];
     matchMarkers = [];
   }
-  function styleMatch(index, current) {
-    const list = matchDecorations[index];
-    if (!list) return;
-    const color = current ? HIGHLIGHT_CURRENT : HIGHLIGHT_ALL;
-    for (const d of list) {
-      d.__hl = color;
-      if (d.element) d.element.style.backgroundColor = color;
-    }
-  }
   function renderFindDecorations() {
     clearFindDecorations();
     const buffer = term.buffer.active;
@@ -120,103 +127,172 @@
     }
   }
 
+  let searchId = 0, hitCount = 0, hitOrdinal = -1, searchTimer = 0;
+  let waitingForIndex = false, searchTarget = null;
+  const refreshButton = document.getElementById('findRefresh');
+  const send = payload => window.chrome.webview.postMessage(payload);
+
   function openFind() {
+    const wasOpen = findBar.classList.contains('visible');
     findBar.classList.add('visible');
     const selected = term.getSelection();
-    if (selected && !selected.includes('\n') && selected.length <= 200) {
+    if (!wasOpen && selected && !selected.includes('\n') && selected.length <= 200)
       findText.value = selected;
-    }
     findText.focus();
     findText.select();
-    refreshFind();
+    if (!wasOpen) startSearch();
   }
   window.openTerminalFind = openFind;
 
   function closeFind() {
     findBar.classList.remove('visible');
-    matches = [];
-    selectedMatch = -1;
-    clearFindDecorations();
-    term.clearSelection();
+    startSearch();
     term.focus();
   }
 
-  function refreshFind(selectFirst = true) {
-    matches = [];
-    selectedMatch = -1;
-    const needle = findText.value.toLocaleLowerCase();
-    if (needle) {
-      const buffer = term.buffer.active;
-      let folded = '';
-      let positions = [];
-      function append(chars, row, column, width) {
-        for (const codepoint of chars) {
-          const lower = codepoint.toLocaleLowerCase();
-          folded += lower;
-          for (let k = 0; k < lower.length; k++)
-            positions.push({ row, column, width });
-        }
-      }
-      function scan() {
-        let start = 0;
-        let index;
-        while ((index = folded.indexOf(needle, start)) !== -1) {
-          const first = positions[index];
-          const last = positions[index + needle.length - 1];
-          if (first && last) {
-            matches.push({
-              row: first.row, column: first.column,
-              width: (last.row - first.row) * term.cols +
-                last.column - first.column + last.width
-            });
-          }
-          start = index + Math.max(needle.length, 1);
-        }
-      }
-      for (let row = 0; row < buffer.length; row++) {
-        const line = buffer.getLine(row);
-        if (!line) continue;
-        if (!line.isWrapped && positions.length) {
-          scan();
-          folded = '';
-          positions = [];
-        }
-        const visible = line.translateToString(true);
-        let consumed = 0;
-        for (let col = 0; col < line.length && consumed < visible.length; col++) {
-          const cell = line.getCell(col);
-          if (!cell || cell.getWidth() === 0) continue;
-          const chars = cell.getChars() || ' ';
-          const segment = chars.slice(0, visible.length - consumed);
-          append(segment, row, col, cell.getWidth());
-          consumed += segment.length;
-        }
-      }
-      if (positions.length) scan();
-    }
-    renderFindDecorations();
-    if (matches.length && selectFirst) navigateFind(1);
-    else if (!matches.length) {
-      findCount.textContent = '0/0';
-    }
-  }
-
-  function navigateFind(direction) {
-    if (!matches.length) {
+  function startSearch(delay = 0) {
+    clearTimeout(searchTimer);
+    hitCount = 0;
+    hitOrdinal = -1;
+    searchTarget = null;
+    waitingForIndex = false;
+    clearFindDecorations();
+    term.clearSelection();
+    refreshButton.classList.remove('changed');
+    refreshButton.title = '重新搜索全部日志';
+    const id = ++searchId;
+    send({ type: 'search', text: '', id });
+    const text = findText.value;
+    if (!findBar.classList.contains('visible') || !text) {
       findCount.textContent = '0/0';
       return;
     }
-    const previous = selectedMatch;
-    selectedMatch = (selectedMatch + direction + matches.length) % matches.length;
-    const found = matches[selectedMatch];
-    term.scrollToLine(found.row);
-    term.select(found.column, found.row, found.width);
-    findCount.textContent = (selectedMatch + 1) + '/' + matches.length;
-    if (previous !== selectedMatch) styleMatch(previous, false);
-    styleMatch(selectedMatch, true);
+    findCount.textContent = '搜索中…';
+    searchTimer = setTimeout(() => send({ type: 'search', text, id }), delay);
   }
 
-  findText.addEventListener('input', () => refreshFind());
+  // translateToString(true) 去掉行末空单元格，保留实际写入的空格和制表符留下的间隙。
+  function visibleLine(buffer, first, end) {
+    let text = '';
+    for (let r = first; r < end; r++) text += buffer.getLine(r).translateToString(true);
+    return text.toLowerCase();
+  }
+
+  function* occurrences(text, needle) {
+    if (!needle) return;
+    let at = 0;
+    while ((at = text.indexOf(needle, at)) !== -1) {
+      yield at;
+      at += needle.length;
+    }
+  }
+
+  // 只有包含控制符的行需要离屏解析。按当前列宽写入，不触碰用户的视口和选择。
+  function countRendered({ id, batch, needle, lines }) {
+    if (id !== searchId) return;
+    needle = needle.toLowerCase();
+    const scratch = new Terminal({ cols: term.cols, rows: 2, scrollback: 20000 });
+    const counts = [];
+    lines.forEach((text, i) => {
+      scratch.write((i ? '\r\n' : '') + text, () => {
+        const buffer = scratch.buffer.active;
+        const last = buffer.baseY + buffer.cursorY;
+        let first = last;
+        while (first > 0 && buffer.getLine(first).isWrapped) first--;
+        let count = 0;
+        for (const _ of occurrences(visibleLine(buffer, first, last + 1), needle)) count++;
+        counts.push(count);
+        if (counts.length === lines.length) {
+          send({ type: 'renderCounts', batch, counts });
+          queueMicrotask(() => scratch.dispose());
+        }
+      });
+    });
+  }
+
+  // 与离屏计数使用同一可见文本，再把命中位置换算为 xterm 单元格坐标。
+  function refreshFind() {
+    matches = [];
+    selectedMatch = -1;
+    const needle = findText.value.toLowerCase();
+    if (!needle || !findBar.classList.contains('visible')) {
+      clearFindDecorations();
+      return;
+    }
+    const buffer = term.buffer.active;
+    let logical = 0;
+    for (let row = 0; row < buffer.length; logical++) {
+      const firstRow = row;
+      do { row++; } while (row < buffer.length && buffer.getLine(row)?.isWrapped);
+      const target = searchTarget?.local === logical;
+      if (matches.length >= MAX_HIGHLIGHTS && !target) {
+        if (!searchTarget || logical > searchTarget.local) break;
+        continue;
+      }
+      const text = visibleLine(buffer, firstRow, row);
+      if (!text.includes(needle)) continue;
+      const cells = [];
+      for (let r = firstRow; r < row; r++) {
+        const line = buffer.getLine(r);
+        let remaining = line.translateToString(true).length;
+        for (let c = 0; c < line.length && remaining > 0; c++) {
+          const cell = line.getCell(c);
+          if (!cell || !cell.getWidth()) continue;
+          const value = cell.getChars() || ' ';
+          remaining -= value.length;
+          const length = value.toLowerCase().length;
+          for (let k = 0; k < length; k++)
+            cells.push({ row: r, column: c, width: cell.getWidth() });
+        }
+      }
+      let occurrence = 0;
+      for (const at of occurrences(text, needle)) {
+        const current = target && occurrence === searchTarget.occurrence;
+        if (matches.length < MAX_HIGHLIGHTS || current) {
+          const a = cells[at], b = cells[at + needle.length - 1];
+          if (current) {
+            if (matches.length === MAX_HIGHLIGHTS) matches.pop();
+            selectedMatch = matches.length;
+          }
+          matches.push({ row: a.row, column: a.column,
+            width: (b.row - a.row) * term.cols + b.column - a.column + b.width });
+        }
+        occurrence++;
+      }
+    }
+    renderFindDecorations();
+  }
+
+  function navigateFind(direction) {
+    if (!hitCount) return;
+    hitOrdinal = (hitOrdinal + direction + hitCount) % hitCount;
+    send({ type: 'findHit', id: searchId, ordinal: hitOrdinal });
+  }
+
+  function markChanged() {
+    refreshButton.classList.add('changed');
+    refreshButton.title = '日志已更新，点击重新搜索';
+  }
+
+  function handleSearchMessage(m) {
+    if (m.id !== searchId) return;
+    if (m.type === 'searchWaiting') {
+      waitingForIndex = true;
+      findCount.textContent = lineTimes.length ? '索引中…' : '0/0';
+    } else if (m.type === 'searchProgress') {
+      findCount.textContent = '搜索 ' + m.percent + '%';
+    } else if (m.type === 'searchDone') {
+      hitCount = m.count;
+      if (m.changed) markChanged();
+      if (hitCount) navigateFind(1);
+      else findCount.textContent = '0/0';
+    } else if (m.type === 'searchError') {
+      findCount.textContent = '请重试';
+    }
+  }
+
+  refreshButton.addEventListener('click', () => startSearch());
+  findText.addEventListener('input', () => startSearch(280));
   findText.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -247,13 +323,26 @@
   });
   window.setFindText = function (text) {
     findText.value = text;
-    refreshFind();
+    startSearch();
   };
 
   // 只读：复制走宿主剪贴板，不向设备转发任何按键
   term.attachCustomKeyEventHandler(event => {
     if (event.type !== 'keydown') return true;
     const key = event.key.toLowerCase();
+    if (!event.altKey && !event.metaKey && !event.shiftKey) {
+      if (key === 'home' || key === 'end') {
+        moveToEdge(key === 'home', true);
+        return false;
+      }
+      if (key === 'pageup' || key === 'pagedown') {
+        const older = key === 'pageup';
+        pagingUntil = performance.now() + 300;
+        if (!hasScrollRange() || atEdge(older)) requestEdge(older, false);
+        else term.scrollPages(older ? -1 : 1);
+        return false;
+      }
+    }
     const copy = event.ctrlKey && (
       (event.shiftKey && key === 'c') || (!event.shiftKey && key === 'insert'));
     if (copy) {
@@ -267,57 +356,89 @@
   new ResizeObserver(() => {
     try { fitAddon.fit(); } catch (e) { /* 容器为 0 尺寸时忽略 */ }
   }).observe(document.getElementById('term'));
-  term.onResize(() => { refreshFind(false); postViewportTime(true); });
-
-  // 滚动到上下边缘时通知宿主加载更多历史（宿主以 setLoading 防重入）
-  let loading = false;
-  window.setLoading = function (v) { loading = v; };
-  const viewport = term.element.querySelector('.xterm-viewport');
-  let edgePostPending = false;
-  // 视口接近底部 = 用户想看最新：宿主据此连续补齐到数据末尾；滚离即取消
-  let bottomIntent = false;
-  // 视口贴顶 = 用户想看最早：宿主据此连续向前补齐到有效历史起点；滚离即取消
-  let topIntent = false;
-  function isNearBottom() {
-    if (!viewport) return false;
-    return viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 80;
-  }
-  window.bottomIntent = function () { return bottomIntent; };
-  window.topIntent = function () { return topIntent; };
-  const hasScrollRange = () => term.buffer.active.baseY > 0 ||
-    !!(viewport && viewport.scrollHeight - viewport.clientHeight > 2);
-  // At an unscrollable viewport both edges coincide. Only an explicit
-  // downward gesture/button should request newer history in that case.
-  function requestNewer() {
-    bottomIntent = true;
-    topIntent = false;
-    if (loading || edgePostPending) return;
-    edgePostPending = true;
-    window.chrome.webview.postMessage({ type: 'loadNewer' });
-  }
-  const checkEdges = () => {
-    if (loading || edgePostPending || !viewport || !hasScrollRange()) return;
-    if (viewport.scrollTop <= 0) {
-      edgePostPending = true;
-      window.chrome.webview.postMessage({ type: 'loadOlder' });
-    } else if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1) {
-      requestNewer();
-    }
-  };
-  viewport?.addEventListener('scroll', () => {
-    bottomIntent = isNearBottom();
-    topIntent = viewport.scrollTop <= 0;
-    scheduleScrollStateUpdate();
-    postViewportTime(false);
-    if (!edgePostPending) checkEdges();
-  }, { passive: true });
-  // 宿主回执经 PostWebMessageAsJson 派发在 window.chrome.webview 上（不是 window）
-  window.chrome.webview?.addEventListener?.('message', e => {
-    if (e.data && e.data.type === 'edgeHandled') edgePostPending = false;
+  let logicalRows = null;
+  let searchCols = term.cols;
+  term.onResize(({ cols }) => {
+    logicalRows = null;
+    if (cols !== searchCols && findBar.classList.contains('visible')) startSearch(280);
+    searchCols = cols;
+    restoredRow = term.buffer.active.viewportY;
+    if (!loading) { refreshFind(); postViewportTime(true); }
   });
 
-  // “回到底部”按钮：与实时串口终端（index.html）同一套实现，行为保持一致。
-  // 点击回底后落在贴底边缘，贴底补齐逻辑会自动接手追到最新。
+  // 索引就绪前仍支持原生滚动条直达首末页。滚轮和翻页键只续读相邻记录。
+  const viewport = term.element.querySelector('.xterm-viewport');
+  const hasScrollRange = () => term.buffer.active.baseY > 0 ||
+    !!(viewport && viewport.scrollHeight - viewport.clientHeight > 2);
+  let loading = false;
+  let restoredRow = -1;
+  let pendingEdge = null;
+  let queuedEdge = null;
+  let pagingUntil = 0;
+
+  function cancelPage() {
+    queuedEdge = null;
+    if (pendingEdge && !pendingEdge.cancelled) {
+      pendingEdge.cancelled = true;
+      window.chrome.webview.postMessage({ type: 'cancelPage' });
+    }
+  }
+  function requestEdge(older, jump) {
+    if (loading) return;
+    if (pendingEdge) {
+      if (!pendingEdge.cancelled && pendingEdge.older === older && pendingEdge.jump === jump) return;
+      cancelPage();
+      queuedEdge = { older, jump };
+      return;
+    }
+    pendingEdge = { older, jump };
+    window.chrome.webview.postMessage({ type: older ? 'loadOlder' : 'loadNewer', jump });
+  }
+  window.chrome.webview.addEventListener('message', e => {
+    if (e.data?.type !== 'edgeHandled') return;
+    pendingEdge = null;
+    const next = queuedEdge;
+    queuedEdge = null;
+    if (next) requestEdge(next.older, next.jump);
+  });
+
+  function atEdge(older) {
+    return older ? viewport.scrollTop <= 0 :
+      viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+  }
+  viewport?.addEventListener('scroll', () => {
+    if (loading) return;
+    scheduleScrollStateUpdate();
+    const top = atEdge(true);
+    postViewportTime(top);
+    // 重绘、搜索定位等引起的滚动不能触发下一次翻页。
+    if (term.buffer.active.viewportY === restoredRow) return;
+    restoredRow = -1;
+    if (!hasScrollRange()) return;
+    if (top || atEdge(false)) requestEdge(top, !overview && performance.now() > pagingUntil);
+    else cancelPage();
+  }, { passive: true });
+
+  // 已经贴边时滚轮不会再产生 scroll 事件，直接响应手势（包括不足一屏的日志）。
+  term.element.addEventListener('wheel', e => {
+    if (e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || !e.deltaY || loading) return;
+    if (drag) return;
+    send({ type: 'cancelSeek' });
+    pagingUntil = performance.now() + 300;
+    const older = e.deltaY < 0;
+    if (!hasScrollRange() || atEdge(older)) requestEdge(older, false);
+  }, { capture: true, passive: true });
+  term.element.addEventListener('pointerdown', () => { pagingUntil = 0; }, true);
+
+  function moveToEdge(older, jump) {
+    if (loading) return;
+    if (older) term.scrollToTop();
+    else term.scrollToBottom();
+    if (viewport) viewport.scrollTop = older ? 0 : viewport.scrollHeight;
+    restoredRow = term.buffer.active.viewportY;
+    requestEdge(older, jump);
+    scheduleScrollStateUpdate();
+  }
   const jumpBottom = document.getElementById('jumpBottom');
   const atBottom = () => term.buffer.active.viewportY >= term.buffer.active.baseY;
   const updateScrollState = () => {
@@ -328,7 +449,8 @@
     const shortHistory = !hasScrollRange();
     jumpBottom.textContent = shortHistory ? '↓ 加载最新' : '↓ 回到底部';
     jumpBottom.title = shortHistory ? '手动加载最新历史日志' : '回到底部';
-    jumpBottom.classList.toggle('visible', shortHistory || !atBottom() || !!domAboveBottom);
+    jumpBottom.classList.toggle('visible', shortHistory || !atBottom() || !!domAboveBottom || overview?.atEnd === false);
+    updateRail();
   };
   let scrollUpdatePending = false;
   const scheduleScrollStateUpdate = () => {
@@ -339,33 +461,139 @@
       updateScrollState();
     });
   };
+  // 一个全局滚动条覆盖整个逻辑行范围。拖动预览在本地完成，只提交最后的目标。
+  const rail = document.getElementById('rail');
+  const thumb = document.getElementById('thumb');
+  const preview = document.getElementById('preview');
+  let overview = null, drag = null;
+  function updateRail() {
+    if (!overview || drag || loading) return;
+    const { count, first } = overview;
+    const visible = Math.min(count, term.rows);
+    const height = Math.min(rail.clientHeight, Math.max(24, rail.clientHeight * visible / count));
+    const max = Math.max(0, count - visible);
+    const line = Math.min(max, Math.max(0, first + firstVisibleLogicalIndex()));
+    const fraction = atBottom() && overview.atEnd ? 1 : line / Math.max(1, max);
+    thumb.style.height = height + 'px';
+    thumb.style.top = Math.round((rail.clientHeight - height) * fraction) + 'px';
+    rail.setAttribute('aria-valuemax', count);
+    rail.setAttribute('aria-valuenow', line + 1);
+    rail.setAttribute('aria-valuetext', '第 ' + (line + 1) + ' 行，共 ' + count + ' 行');
+  }
+  function dragTo(e) {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    const travel = Math.max(1, rail.clientHeight - thumb.offsetHeight);
+    const y = Math.max(0, Math.min(travel, e.clientY - rail.getBoundingClientRect().top - drag.grab));
+    thumb.style.top = y + 'px';
+    drag.fraction = y / travel;
+    drag.row = Math.round(drag.fraction * Math.max(0, drag.count - term.rows));
+    preview.textContent = drag.fraction === 0 ? '最早日志' : drag.fraction === 1 ? '最新日志' :
+      '第 ' + (drag.row + 1).toLocaleString() + ' 行 · ' + Math.round(drag.fraction * 100) + '%';
+    preview.style.top = (y + thumb.offsetHeight / 2) + 'px';
+  }
+  rail.addEventListener('pointerdown', e => {
+    if (!overview || e.button !== 0 || drag) return;
+    e.preventDefault();
+    cancelPage();
+    send({ type: 'cancelSeek' });
+    rail.setPointerCapture(e.pointerId);
+    const grab = e.target === thumb ? e.clientY - thumb.getBoundingClientRect().top : thumb.offsetHeight / 2;
+    drag = { pointer: e.pointerId, grab, count: overview.count };
+    rail.classList.add('dragging');
+    dragTo(e);
+  });
+  rail.addEventListener('pointermove', dragTo);
+  rail.addEventListener('pointerup', e => {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    dragTo(e);
+    const { fraction, row } = drag;
+    drag = null;
+    rail.classList.remove('dragging');
+    term.focus();
+    if (fraction === 0 || fraction === 1) moveToEdge(fraction === 0, true);
+    else send({ type: 'seek', row });
+  });
+  rail.addEventListener('lostpointercapture', () => {
+    if (!drag) return;
+    drag = null;
+    rail.classList.remove('dragging');
+    updateRail();
+  });
+  rail.addEventListener('wheel', e => {
+    if (!e.deltaY || e.ctrlKey) return;
+    e.preventDefault();
+    const older = e.deltaY < 0;
+    if (atEdge(older)) requestEdge(older, false);
+    else term.scrollLines(older ? -3 : 3);
+  }, { passive: false });
+  rail.addEventListener('keydown', e => {
+    if (e.key === 'Home' || e.key === 'End') moveToEdge(e.key === 'Home', true);
+    else if (['ArrowUp','ArrowDown','PageUp','PageDown'].includes(e.key)) {
+      const older = e.key.endsWith('Up');
+      if (atEdge(older)) requestEdge(older, false);
+      else term.scrollLines((older ? -1 : 1) * (e.key.startsWith('Page') ? term.rows - 1 : 1));
+    } else return;
+    e.preventDefault();
+  });
+
+  function setOverview(next) {
+    overview = next;
+    document.body.classList.toggle('indexed', !!next);
+    if (!next) {
+      drag = null;
+      rail.classList.remove('dragging');
+    }
+    try { fitAddon.fit(); } catch {}
+    updateRail();
+    updateScrollState();
+    postViewportTime(true);
+  }
+
+  window.chrome.webview.addEventListener('message', ({ data: m }) => {
+    if (!m) return;
+    if (m.type === 'countRendered') {
+      countRendered(m);
+    } else if (m.type === 'overview') {
+      setOverview(m.count ? m : null);
+      if (waitingForIndex) startSearch();
+      else if (m.changed) markChanged();
+    } else if (m.type === 'resetNavigation') {
+      setOverview(null);
+      startSearch();
+    } else if (m.type === 'indexError') {
+      if (waitingForIndex) findCount.textContent = '索引暂不可用';
+    } else if (m.type === 'stampChanged') {
+      startSearch(200);
+    } else if (m.type === 'reveal') {
+      if (m.id != null && (m.id !== searchId || m.ordinal !== hitOrdinal)) return;
+      searchTarget = m.id == null ? null : m;
+      if (searchTarget) {
+        refreshFind();
+        findCount.textContent = (hitOrdinal + 1).toLocaleString() + '/' + hitCount.toLocaleString();
+      }
+      const match = searchTarget && matches[selectedMatch];
+      const row = match ? match.row : rowOfLogicalLine(m.local);
+      term.scrollToLine(Math.max(0, row - (searchTarget ? Math.floor(term.rows / 3) : 0)));
+      restoredRow = term.buffer.active.viewportY;
+      if (match) term.select(match.column, match.row, match.width);
+      else if (searchTarget) term.selectLines(row, row);
+      postViewportTime(true);
+      updateRail();
+    } else handleSearchMessage(m);
+  });
   term.onScroll(scheduleScrollStateUpdate);
   // Native scrollbar drag/track clicks aren't guaranteed to trigger xterm's
   // scroll callback before the next terminal write. Listen to the viewport
   // directly so "回到底部" also appears when the device is completely idle.
   viewport?.addEventListener('pointerup', scheduleScrollStateUpdate);
   viewport?.addEventListener('keyup', scheduleScrollStateUpdate);
-  term.element.addEventListener('wheel', e => {
-    scheduleScrollStateUpdate();
-    if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey &&
-        e.deltaY > 0 && !hasScrollRange()) requestNewer();
-  }, { passive: true });
   jumpBottom.addEventListener('click', () => {
-    term.scrollToBottom();
-    if (viewport) viewport.scrollTop = viewport.scrollHeight;
     term.focus();
-    requestNewer(); // scrollToBottom may not move the viewport at all
-    scheduleScrollStateUpdate();
+    moveToEdge(false, true);
   });
   term.onWriteParsed(scheduleScrollStateUpdate);
   term.onResize(scheduleScrollStateUpdate);
   scheduleScrollStateUpdate();
-  // 补齐加载完成后由宿主调用：用户拖到底部的意图就是看最新，把视口带到真正的底部
-  window.scrollToEnd = function () {
-    term.scrollToBottom();
-    bottomIntent = true;
-    postViewportTime(true);
-  };
 
   // 历史内容（base64 承载 UTF-8 文本，含设备原始 ANSI 序列）
   function decodeB64(b64) {
@@ -387,7 +615,7 @@
 
   // 确保 scrollback 容纳当前 buffer + 写入余量：在每次写入前调用。
   // xterm.js 支持运行时修改 options.scrollback 并立即生效。
-  // 上限 300000（≈60MB），超过后由 bufferPressure 消息通知宿主裁剪。
+  // 上限 300000，超过后由宿主裁剪。
   function ensureScrollback(extraRows) {
     var cap = 300000;
     var need = term.buffer.active.length + (extraRows || 0) + 5000;
@@ -395,20 +623,53 @@
       term.options.scrollback = Math.min(need, cap);
   }
 
-  // 整体重设：scrollTop = 'keep'（按内容锚定保持视口）| 'top' | 'bottom' | 行号
-  window.setHistoryB64 = function (b64, scrollTop, times) {
+  function historyRendered(version, keepStart = false) {
+    logicalRows = null;
+    restoredRow = term.buffer.active.viewportY;
+    loading = false;
+    scheduleScrollStateUpdate();
+    refreshFind(false);
+    postViewportTime(true);
+    send({ type: 'historyRendered', version, keepStart,
+      overflow: term.buffer.active.length >= term.options.scrollback });
+  }
+
+  // 相邻翻页按新旧窗口重叠的逻辑行定位，长行的物理折行也计入位移。
+  // 物理行对照表仅在换页或改变宽度时失效。拖动和滚轮滚动时二分定位。
+  function rowsByLine() {
+    if (logicalRows) return logicalRows;
+    const b = term.buffer.active;
+    logicalRows = [];
+    for (let row = 0; row < b.length; row++)
+      if (!b.getLine(row)?.isWrapped) logicalRows.push(row);
+    return logicalRows;
+  }
+  function rowOfLogicalLine(index) {
+    return rowsByLine()[Math.max(0, index)] ?? term.buffer.active.baseY;
+  }
+
+  // 整体重设：'keep'（时间戳切换）| 'top' | 'bottom' | { shift, step }（翻页）
+  window.setHistoryB64 = function (b64, scrollTop, times, version) {
     ensureScrollback(Array.isArray(times) ? times.length : 0);
     lineTimes = Array.isArray(times) ? times : [];
     const buffer = term.buffer.active;
     let anchorRow = -1, anchorText = '';
+    let nextIndex = 0, wrappedOffset = 0;
+    if (typeof scrollTop === 'object' && 'shift' in scrollTop) {
+      nextIndex = firstVisibleLogicalIndex() + scrollTop.shift;
+      wrappedOffset = buffer.viewportY - logicalStartRow(buffer);
+    }
     if (scrollTop === 'keep') {
       anchorRow = buffer.viewportY;
       const line = buffer.getLine(anchorRow);
       if (line) anchorText = stripStampPrefix(line.translateToString(true));
     }
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
+    searchTarget = null;
+    loading = true;
     term.reset();
     term.write(text, () => {
+      logicalRows = null;
       if (scrollTop === 'keep') {
         // 时间戳开关会改变长行换行数，行号随之漂移；
         // 以“视口首行内容”为锚，在新缓冲中就近搜索同一内容行
@@ -429,75 +690,62 @@
           if (found >= 0) restoreRow = found;
         }
         term.scrollToLine(restoreRow);
-      } else if (scrollTop === 'top') term.scrollToLine(0);
-      else if (typeof scrollTop === 'number') term.scrollToLine(scrollTop);
-      else term.scrollToBottom();
-      refreshFind(false);
-      postViewportTime(true);
-      if (term.buffer.active.length >= term.options.scrollback)
-        window.chrome.webview.postMessage({ type: 'bufferOverflow' });
+      } else if (scrollTop === 'top') {
+        term.scrollToLine(0);
+        if (viewport) viewport.scrollTop = 0;
+      } else if (typeof scrollTop === 'object' && 'target' in scrollTop) {
+        term.scrollToLine(rowOfLogicalLine(scrollTop.target));
+      } else if (typeof scrollTop === 'object') {
+        const target = rowOfLogicalLine(nextIndex) + wrappedOffset + scrollTop.step;
+        term.scrollToLine(Math.max(0, Math.min(target, term.buffer.active.baseY)));
+      } else term.scrollToBottom();
+      historyRendered(version, scrollTop === 'top' || scrollTop?.shift > 0);
     });
   };
 
-  // 在已有内容末尾追加（xterm 保持当前视口位置）
-  // 写入后检测：buffer 达到 scrollback 上限 = xterm 已淘汰前部物理行，
-  // 通知宿主裁剪逻辑窗口头并整体重设，保证 xterm 和宿主窗口一致。
-  window.appendB64 = function (b64, times) {
-    ensureScrollback(Array.isArray(times) ? times.length : 0);
-    if (Array.isArray(times)) lineTimes = lineTimes.concat(times);
+  // 未裁剪时只写增量。xterm 默认追到新末尾，恢复到用户原来阅读的位置附近。
+  window.appendB64 = function (b64, times, version) {
+    ensureScrollback(times.length);
+    lineTimes = lineTimes.concat(times);
     const text = decodeB64(b64).replace(/\n/g, '\r\n');
+    const previous = term.buffer.active.viewportY;
+    loading = true;
     term.write(text, () => {
-      refreshFind(false);
-      postViewportTime(true);
-      if (term.buffer.active.length >= term.options.scrollback)
-        window.chrome.webview.postMessage({ type: 'bufferOverflow' });
-      window.chrome.webview.postMessage({ type: 'edgeHandled' });
+      term.scrollToLine(Math.min(previous + 3, term.buffer.active.baseY));
+      historyRendered(version);
     });
   };
 
-  // 原位重写最后一行（未完成尾行的后续内容重组）：宿主保证内容不含换行。
-  window.replaceLastB64 = function (b64, utcMs) {
-    ensureScrollback(3);
-    if (Array.isArray(utcMs) && utcMs.length) {
-      if (lineTimes.length) lineTimes[lineTimes.length - 1] = utcMs[0];
-      else lineTimes = [utcMs[0]];
-    }
-    const text = decodeB64(b64);
-    term.write('\r\x1b[2K' + text + '\x1b[J', () => {
-      refreshFind(false);
-      postViewportTime(true);
-    });
-  };
-
-  // 状态栏“当前定位”：把视口首行换算成逻辑行号，再查宿主发来的时间表
-  // 上报（节流；换行折叠的续行向上归并到逻辑行首）。
-  let lastViewportPost = 0;
-  function firstVisibleLogicalIndex() {
-    const b = term.buffer.active;
+  let lastViewportPost = 0, viewportTimer = 0;
+  function logicalStartRow(b) {
     let row = b.viewportY;
-    if (!b.getLine(row)) return -1;
-    while (row > 0) {
-      const prev = b.getLine(row - 1);
-      if (!prev || !prev.isWrapped) break;
-      row--;
+    while (row > 0 && b.getLine(row)?.isWrapped) row--;
+    return row;
+  }
+  function firstVisibleLogicalIndex() {
+    const rows = rowsByLine();
+    const row = term.buffer.active.viewportY;
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (rows[mid] <= row) lo = mid + 1;
+      else hi = mid;
     }
-    let idx = 0;
-    for (let i = 0; i < row; i++) {
-      const l = b.getLine(i);
-      if (l && !l.isWrapped) idx++;
-    }
-    return idx;
+    return lo - 1;
   }
   function postViewportTime(force) {
     const now = Date.now();
-    if (!force && now - lastViewportPost < 150) return;
-    lastViewportPost = now;
-    let utc = null;
-    if (lineTimes.length) {
-      const idx = firstVisibleLogicalIndex();
-      if (idx >= 0) utc = lineTimes[Math.min(idx, lineTimes.length - 1)];
+    // 连续滚动时节流，但停止后仍然上报最终行号。
+    clearTimeout(viewportTimer);
+    const wait = 100 - (now - lastViewportPost);
+    if (!force && wait > 0) {
+      viewportTimer = setTimeout(() => postViewportTime(true), wait);
+      return;
     }
-    window.chrome.webview.postMessage({ type: 'viewportTime', utcMs: utc });
+    lastViewportPost = now;
+    const idx = lineTimes.length ? firstVisibleLogicalIndex() : -1;
+    const utc = idx >= 0 ? lineTimes[Math.min(idx, lineTimes.length - 1)] : null;
+    send({ type: 'viewportTime', utcMs: utc, localRow: idx });
   }
 
   window.chrome.webview.postMessage({ type: 'ready' });
