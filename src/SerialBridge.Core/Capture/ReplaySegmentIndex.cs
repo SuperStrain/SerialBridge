@@ -40,6 +40,10 @@ public sealed class ReplaySegmentIndex
                 Blocks INTEGER NOT NULL,
                 Bytes INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ReplayLinePositions (
+                Id INTEGER PRIMARY KEY CHECK(Id = 1),
+                Data BLOB NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS IX_ReplaySegments_Time
                 ON ReplaySegments(FirstUtcMs, LastUtcMs);
             """;
@@ -51,6 +55,30 @@ public sealed class ReplaySegmentIndex
         var db = new SqliteConnection(_connectionString);
         db.Open();
         return db;
+    }
+
+    // 可重建的稀疏行号索引。使用独立的短事务，不持有采集锁，不写日志正文。
+    internal static byte[]? LinePositions(string directory, byte[]? data = null)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(directory, "index.db"),
+            Mode = data is null ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
+            Pooling = false,
+            DefaultTimeout = 1
+        }.ToString());
+        db.Open();
+        if (!HasTable(db, "ReplayLinePositions")) return null;
+        using var cmd = db.CreateCommand();
+        if (data is null)
+        {
+            cmd.CommandText = "SELECT Data FROM ReplayLinePositions WHERE Id=1";
+            return cmd.ExecuteScalar() as byte[];
+        }
+        cmd.CommandText = "INSERT OR REPLACE INTO ReplayLinePositions(Id,Data) VALUES(1,$data)";
+        cmd.Parameters.AddWithValue("$data", data);
+        cmd.ExecuteNonQuery();
+        return null;
     }
 
     public sealed record Segment(Guid Id, long FirstUtcMs, long LastUtcMs, long SizeBytes);
@@ -199,7 +227,7 @@ public sealed class ReplaySegmentIndex
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayLoss; DELETE FROM ReplayMetadata WHERE Key <> 'revision'; INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1; COMMIT;";
+        cmd.CommandText = "BEGIN; DELETE FROM ReplaySegments; DELETE FROM ReplayLinePositions; DELETE FROM ReplayLoss; DELETE FROM ReplayMetadata WHERE Key <> 'revision'; INSERT INTO ReplayMetadata(Key, Value) VALUES('revision', 1) ON CONFLICT(Key) DO UPDATE SET Value=Value+1; COMMIT;";
         cmd.ExecuteNonQuery();
     }
 }

@@ -100,20 +100,23 @@
             </Grid>
         </Border>
 
-        <!-- 顶部工具栏：导出 / 时间戳 / 搜索入口（右对齐） -->
         <Border Grid.Row="1" Background="#181825" Padding="12,6,12,8">
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <DockPanel>
+                <TextBlock x:Name="RowPosition" VerticalAlignment="Center" Style="{StaticResource ToolText}"
+                           ToolTip="按全部日志的逻辑行定位。拖动右侧滚动条跳转，滚轮连续浏览。" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                 <ToggleButton x:Name="StampCheck" Content="时间戳" Click="OnStampChanged" Margin="0,0,6,0"
                           ToolTip="时间戳开关：勾选后正文行首显示时间（默认不显示；导出时另有选择）" />
                 <ui:Button Content="搜索" Click="OnFindOpenClick"
-                        ToolTip="搜索日志（Ctrl+F）" Margin="0,0,6,0" />
+                        ToolTip="搜索全部历史日志（Ctrl+F）" Margin="0,0,6,0" />
                 <ui:Button x:Name="ExportButton" Content="导出" Click="OnExportClick"
                         ToolTip="导出日志（全部 / 指定时间范围 / 当前加载）" />
                 <ui:Button x:Name="ExportCancelButton" Content="取消导出"
                         Click="OnExportCancelClick" Visibility="Collapsed" Margin="-6,0,0,0" />
                 <ui:Button x:Name="ClearButton" Content="清空" Click="OnClearClick" Margin="6,0,0,0"
                         ToolTip="清空该映射的全部回溯日志（不可恢复，记录继续进行）" />
-            </StackPanel>
+                </StackPanel>
+            </DockPanel>
         </Border>
 
         <!-- 正文：与实时串口终端同一套 WebView2 + xterm.js 渲染（只读历史） -->
