@@ -52,6 +52,7 @@
 <button type="button" id="jumpBottom" title="回到底部">↓ 回到底部</button>
 <script src="xterm.js"></script>
 <script src="addon-fit.js"></script>
+<script src="terminal-search.js"></script>
 <script>
   // 日志回溯视图：与实时终端同一套 xterm.js 渲染与查找逻辑（只读）。
   const term = new Terminal({
@@ -79,53 +80,9 @@
   const findBar = document.getElementById('findBar');
   const findText = document.getElementById('findText');
   const findCount = document.getElementById('findCount');
-  let matches = [];
-  let selectedMatch = -1;
-
-  // 命中项高亮：所有匹配铺半透明蓝，当前匹配叠加更强底色（与实时终端一致）。
-  const HIGHLIGHT_ALL = '#89B4FA2E';
-  const HIGHLIGHT_CURRENT = '#89B4FA59';
-  const MAX_HIGHLIGHTS = 500;
-  let matchDecorations = [];
-  let matchMarkers = [];
-  function clearFindDecorations() {
-    for (const list of matchDecorations)
-      for (const d of list) { try { d.dispose(); } catch (e) { /* 已随行驱逐 */ } }
-    for (const m of matchMarkers) { try { m.dispose(); } catch (e) { /* 同上 */ } }
-    matchDecorations = [];
-    matchMarkers = [];
-  }
-  function renderFindDecorations() {
-    clearFindDecorations();
-    const buffer = term.buffer.active;
-    const cursorAbs = buffer.baseY + buffer.cursorY;
-    const count = Math.min(matches.length, MAX_HIGHLIGHTS);
-    for (let i = 0; i < count; i++) {
-      const m = matches[i];
-      const parts = [];
-      const color = i === selectedMatch ? HIGHLIGHT_CURRENT : HIGHLIGHT_ALL;
-      let row = m.row, col = m.column, remaining = m.width;
-      while (remaining > 0 && row >= 0 && row < buffer.length && col < term.cols) {
-        const seg = Math.min(remaining, term.cols - col);
-        if (seg <= 0) break;
-        let marker;
-        try { marker = term.registerMarker(row - cursorAbs); } catch (e) { marker = undefined; }
-        if (marker) {
-          const d = term.registerDecoration({ marker, x: col, width: seg, height: 1 });
-          if (d) {
-            d.__hl = color;
-            d.onRender(el => { el.style.backgroundColor = d.__hl; });
-            parts.push(d);
-            matchMarkers.push(marker);
-          } else marker.dispose();
-        }
-        remaining -= seg;
-        row++;
-        col = 0;
-      }
-      matchDecorations.push(parts);
-    }
-  }
+  const highlights = TerminalSearch.highlights(term);
+  const { visibleLine, occurrences } = TerminalSearch;
+  let selectedHit = null;
 
   let searchId = 0, hitCount = 0, hitOrdinal = -1, searchTimer = 0;
   let waitingForIndex = false, searchTarget = null;
@@ -156,7 +113,8 @@
     hitOrdinal = -1;
     searchTarget = null;
     waitingForIndex = false;
-    clearFindDecorations();
+    highlights.clear();
+    selectedHit = null;
     term.clearSelection();
     refreshButton.classList.remove('changed');
     refreshButton.title = '重新搜索全部日志';
@@ -169,22 +127,6 @@
     }
     findCount.textContent = '搜索中…';
     searchTimer = setTimeout(() => send({ type: 'search', text, id }), delay);
-  }
-
-  // translateToString(true) 去掉行末空单元格，保留实际写入的空格和制表符留下的间隙。
-  function visibleLine(buffer, first, end) {
-    let text = '';
-    for (let r = first; r < end; r++) text += buffer.getLine(r).translateToString(true);
-    return text.toLowerCase();
-  }
-
-  function* occurrences(text, needle) {
-    if (!needle) return;
-    let at = 0;
-    while ((at = text.indexOf(needle, at)) !== -1) {
-      yield at;
-      at += needle.length;
-    }
   }
 
   // 只有包含控制符的行需要离屏解析。按当前列宽写入，不触碰用户的视口和选择。
@@ -210,57 +152,15 @@
     });
   }
 
-  // 与离屏计数使用同一可见文本，再把命中位置换算为 xterm 单元格坐标。
   function refreshFind() {
-    matches = [];
-    selectedMatch = -1;
-    const needle = findText.value.toLowerCase();
-    if (!needle || !findBar.classList.contains('visible')) {
-      clearFindDecorations();
+    selectedHit = null;
+    if (!findText.value || !findBar.classList.contains('visible')) {
+      highlights.clear();
       return;
     }
-    const buffer = term.buffer.active;
-    let logical = 0;
-    for (let row = 0; row < buffer.length; logical++) {
-      const firstRow = row;
-      do { row++; } while (row < buffer.length && buffer.getLine(row)?.isWrapped);
-      const target = searchTarget?.local === logical;
-      if (matches.length >= MAX_HIGHLIGHTS && !target) {
-        if (!searchTarget || logical > searchTarget.local) break;
-        continue;
-      }
-      const text = visibleLine(buffer, firstRow, row);
-      if (!text.includes(needle)) continue;
-      const cells = [];
-      for (let r = firstRow; r < row; r++) {
-        const line = buffer.getLine(r);
-        let remaining = line.translateToString(true).length;
-        for (let c = 0; c < line.length && remaining > 0; c++) {
-          const cell = line.getCell(c);
-          if (!cell || !cell.getWidth()) continue;
-          const value = cell.getChars() || ' ';
-          remaining -= value.length;
-          const length = value.toLowerCase().length;
-          for (let k = 0; k < length; k++)
-            cells.push({ row: r, column: c, width: cell.getWidth() });
-        }
-      }
-      let occurrence = 0;
-      for (const at of occurrences(text, needle)) {
-        const current = target && occurrence === searchTarget.occurrence;
-        if (matches.length < MAX_HIGHLIGHTS || current) {
-          const a = cells[at], b = cells[at + needle.length - 1];
-          if (current) {
-            if (matches.length === MAX_HIGHLIGHTS) matches.pop();
-            selectedMatch = matches.length;
-          }
-          matches.push({ row: a.row, column: a.column,
-            width: (b.row - a.row) * term.cols + b.column - a.column + b.width });
-        }
-        occurrence++;
-      }
-    }
-    renderFindDecorations();
+    const result = TerminalSearch.scan(term, findText.value, { target: searchTarget });
+    selectedHit = result.matches[result.selected];
+    highlights.show(result);
   }
 
   function navigateFind(direction) {
@@ -571,7 +471,7 @@
         refreshFind();
         findCount.textContent = (hitOrdinal + 1).toLocaleString() + '/' + hitCount.toLocaleString();
       }
-      const match = searchTarget && matches[selectedMatch];
+      const match = searchTarget && selectedHit;
       const row = match ? match.row : rowOfLogicalLine(m.local);
       term.scrollToLine(Math.max(0, row - (searchTarget ? Math.floor(term.rows / 3) : 0)));
       restoredRow = term.buffer.active.viewportY;
@@ -628,7 +528,7 @@
     restoredRow = term.buffer.active.viewportY;
     loading = false;
     scheduleScrollStateUpdate();
-    refreshFind(false);
+    refreshFind();
     postViewportTime(true);
     send({ type: 'historyRendered', version, keepStart,
       overflow: term.buffer.active.length >= term.options.scrollback });

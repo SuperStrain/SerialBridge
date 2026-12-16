@@ -38,14 +38,24 @@ public partial class TerminalViewModel : ObservableObject
     public void RefreshStatus()
     {
         Title = _session.Title + " · " + _session.ConnectionDescription;
-        TxBytes = _session.SentBytes;
-        RxBytes = _session.ReceivedBytes;
-        TxText = MappingViewModel.FormatBytes(TxBytes);
-        RxText = MappingViewModel.FormatBytes(RxBytes);
+        RefreshCounters();
         StateText = _session.IsConnected ? "已连接" : "连接已断开";
     }
 
-    public void NoteSent(int bytesCount) => OnStatusChanged();
-    public void NoteReceived(int bytesCount) => OnStatusChanged();
+    public void RefreshCounters()
+    {
+        long tx = _session.SentBytes, rx = _session.ReceivedBytes;
+        if (tx != TxBytes)
+        {
+            TxBytes = tx;
+            TxText = MappingViewModel.FormatBytes(tx);
+        }
+        if (rx != RxBytes)
+        {
+            RxBytes = rx;
+            RxText = MappingViewModel.FormatBytes(rx);
+        }
+    }
+
     public void Detach() => _session.StateChanged -= OnStatusChanged;
 }

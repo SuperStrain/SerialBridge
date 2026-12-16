@@ -17,7 +17,7 @@ public enum ExportScope
 /// 时间范围通过下拉选择日期与时分秒，不使用文本输入；仅“指定时间范围”下显示时间控件。</summary>
 public sealed class ReplayExportDialog : Window
 {
-    private readonly ComboBox _scope = new() { Width = 320 };
+    private readonly ComboBox _scope = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox _startDate = new() { Width = 128 };
     private readonly ComboBox _startHour = new() { Width = 66 };
     private readonly ComboBox _startMinute = new() { Width = 66 };
@@ -35,7 +35,8 @@ public sealed class ReplayExportDialog : Window
 
     private long _rangeStart, _rangeEnd;
 
-    public ReplayExportDialog(long first, long last, int loadedLines, IReadOnlyList<DateTime> datesWithLog)
+    public ReplayExportDialog(long first, long last, int loadedLines, IReadOnlyList<DateTime> datesWithLog,
+        bool hasMissingData, bool evicted)
     {
         _first = first; _last = last; _loadedLines = loadedLines;
         Title = "导出日志";
@@ -47,8 +48,8 @@ public sealed class ReplayExportDialog : Window
         Content = root;
 
         root.Children.Add(new TextBlock { Text = "选择导出范围", Margin = new Thickness(0, 0, 0, 8) });
-        _scope.Items.Add($"全部有效日志（{ToLocal(first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(last):HH:mm:ss}）");
-        _scope.Items.Add($"指定时间范围");
+        _scope.Items.Add($"全部有效日志（{ToLocal(first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(last):yyyy-MM-dd HH:mm:ss}）");
+        _scope.Items.Add("指定时间范围");
         _scope.Items.Add($"当前窗口已加载日志（{_loadedLines} 行）");
         _scope.SelectedIndex = 0;
         _scope.SelectionChanged += (_, _) => UpdateCustomEnabled();
@@ -70,8 +71,18 @@ public sealed class ReplayExportDialog : Window
         root.Children.Add(_startRow);
         root.Children.Add(_endRow);
 
-        _hint = new TextBlock { FontSize = 11, Foreground = Brushes.Gray, Margin = new Thickness(0, 4, 0, 0) };
+        _hint = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
         root.Children.Add(_hint);
+        if (hasMissingData || evicted)
+        {
+            root.Children.Add(new TextBlock
+            {
+                Text = (evicted ? "部分早期日志已按容量上限淘汰。" : "") +
+                       (hasMissingData ? "历史记录中存在已知缺失，导出仅包含可读取的内容。" : ""),
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0),
+                Foreground = Brushes.DarkOrange
+            });
+        }
 
         _stamp.Margin = new Thickness(0, 10, 0, 0);
         root.Children.Add(_stamp);
@@ -164,8 +175,13 @@ public sealed class ReplayExportDialog : Window
         var vis = custom ? Visibility.Visible : Visibility.Collapsed;
         _startRow.Visibility = vis;
         _endRow.Visibility = vis;
-        _hint.Visibility = vis;
-        _hint.Text = custom ? $"有效范围 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):yyyy-MM-dd HH:mm:ss}" : "";
+        _hint.Text = _scope.SelectedIndex switch
+        {
+            1 => $"有效范围 {ToLocal(_first):yyyy-MM-dd HH:mm:ss} ~ {ToLocal(_last):yyyy-MM-dd HH:mm:ss}\n" +
+                 "按行首时间导出整行，包含开始和结束的整秒。",
+            2 => "导出打开此对话框时窗口已加载的所有行，包括滚动区域中未显示的行。",
+            _ => "导出打开此对话框时已保存的全部有效日志，不受窗口加载行数限制。"
+        };
     }
 
     private void OnOk(object sender, RoutedEventArgs e)
@@ -183,17 +199,27 @@ public sealed class ReplayExportDialog : Window
                     return;
                 }
                 _rangeStart = LocalToUtcMs(start);
-                _rangeEnd = LocalToUtcMs(end.AddSeconds(1)) - 1;
-                if (_rangeStart >= _rangeEnd)
+                _rangeEnd = LocalToUtcMs(end) + 999;
+                if (_rangeStart > _rangeEnd)
                 {
-                    _error.Text = "开始时间必须早于结束时间";
+                    _error.Text = "开始时间不能晚于结束时间";
                     return;
                 }
                 _rangeStart = Math.Max(_rangeStart, _first);
                 _rangeEnd = Math.Min(_rangeEnd, _last);
+                if (_rangeStart > _rangeEnd)
+                {
+                    _error.Text = "所选时间不在有效日志范围内";
+                    return;
+                }
                 scope = ExportScope.Range;
                 break;
             case 2:
+                if (_loadedLines == 0)
+                {
+                    _error.Text = "当前窗口尚未加载日志";
+                    return;
+                }
                 scope = ExportScope.Loaded;
                 break;
             default:

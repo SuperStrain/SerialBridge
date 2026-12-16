@@ -127,8 +127,8 @@ public static class ReplayQuery
 
     public static IEnumerable<Line> Read(MappingRuntime mapping, long start, long end,
         CancellationToken ct = default, Action<long, int>? onRawRecord = null, bool strict = false, ReplaySegmentStore.Snapshot? snapshot = null,
-        bool startMidLine = false) =>
-        ReadCore(mapping, start, end, ct, onRawRecord, strict, snapshot, startMidLine);
+        bool startMidLine = false, bool resumable = false) =>
+        ReadCore(mapping, start, end, ct, onRawRecord, strict, snapshot, startMidLine, resumable: resumable);
 
     internal static IEnumerable<Line> ReadIndexed(MappingRuntime mapping, Range range,
         ReplayLineIndex.Point point, CancellationToken ct, ReplayLineIndex.Builder? builder = null) =>
@@ -137,11 +137,13 @@ public static class ReplayQuery
 
     private static IEnumerable<Line> ReadCore(MappingRuntime mapping, long start, long end,
         CancellationToken ct, Action<long, int>? onRawRecord, bool strict, ReplaySegmentStore.Snapshot? snapshot,
-        bool startMidLine, ReplayLineIndex.Point? point = null, ReplayLineIndex.Builder? builder = null)
+        bool startMidLine, ReplayLineIndex.Point? point = null, ReplayLineIndex.Builder? builder = null, bool resumable = false)
     {
         if (end < start) yield break;
         // 已捕获的分段清单无需再次恢复存储、发布活动段或查询索引。
         var store = Open(mapping, out var owned, readOnly: strict || snapshot is not null);
+        if (store is null && snapshot?.Segments.Count > 0)
+            throw new IOException("Replay snapshot invalidated");
         if (store is null) yield break;
         var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
@@ -149,7 +151,7 @@ public static class ReplayQuery
         {
             try
             {
-                foreach (var item in ReadByteAnchored(store, start, end, config.Format, encoding, ct, onRawRecord, snapshot))
+                foreach (var item in ReadByteAnchored(store, start, end, config.Format, encoding, ct, onRawRecord, snapshot, resumable))
                     yield return item;
             }
             finally { if (owned) store.Dispose(); }
@@ -244,96 +246,170 @@ public static class ReplayQuery
         finally { if (owned) store.Dispose(); }
     }
 
-    private static IEnumerable<Line> ReadByteAnchored(ReplaySegmentStore store, long start, long end,
-        DataLogFormat format, Encoding encoding, CancellationToken ct, Action<long, int>? onRawRecord, ReplaySegmentStore.Snapshot? snapshot)
+    // 首个候选分段可能从半行开始。只在本段首个命中块之前没有 LF 时往前找，
+    // 保证跨段行、超长行分片和多字节字符的起点与全量查询一致。
+    private static int AlignedSegment(ReplaySegmentStore store, ReplaySegmentStore.Snapshot snapshot,
+        int first, long start, CancellationToken ct, Microsoft.Data.Sqlite.SqliteConnection? revisions)
     {
-        const int MaxLineBytes = 16384;
-        using var line = new MemoryStream(MaxLineBytes + 4);
-        var decoder = encoding.GetDecoder();
-        // Keep decoder state across size-limited fragments. A multibyte
-        // sequence split by the fragment limit is completed in the next one.
-        string DecodeFragment(bool flush)
+        for (int i = first; i > 0; i--)
         {
-            var chars = new char[encoding.GetMaxCharCount((int)line.Length)];
-            int count = decoder.GetChars(line.GetBuffer(), 0, (int)line.Length, chars, 0, flush);
-            return new string(chars, 0, count);
+            foreach (var record in store.ReadStrictSegment(snapshot, i, ct, revisions))
+            {
+                if (record.UtcMs >= start) break;
+                if (record.Direction == 0 && record.Data.AsSpan().Contains((byte)'\n')) return i;
+            }
         }
-        long time = 0;
-        string recordId = "";
-        bool knownStart = false;
-        bool splitLine = false;
+        return 0;
+    }
+
+    private static IEnumerable<Line> ReadByteAnchored(ReplaySegmentStore store, long start, long end,
+        DataLogFormat format, Encoding encoding, CancellationToken ct, Action<long, int>? onRawRecord,
+        ReplaySegmentStore.Snapshot? snapshot, bool resumable)
+    {
+        snapshot ??= store.CaptureSnapshot(publishedOnly: true);
+        if (format == DataLogFormat.Hex)
         {
             foreach (var record in store.Read(start, end, ct, strict: true, snapshot: snapshot))
             {
                 onRawRecord?.Invoke(record.UtcMs, record.Data.Length);
-                if (format == DataLogFormat.Hex)
-                {
-                    yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
-                        Convert.ToHexString(record.Data)) { RecordId = $"{record.SegmentId:N}:{record.FileOffset}:0" };
-                    continue;
-                }
+                yield return new(record.UtcMs, (record.Direction == 0 ? "OUT " : "IN ") +
+                    Convert.ToHexString(record.Data)) { RecordId = $"{record.SegmentId:N}:{record.FileOffset}:0" };
+            }
+            yield break;
+        }
+
+        var segments = snapshot.Segments;
+        int first = 0;
+        while (first < segments.Count && segments[first].LastUtcMs < start) first++;
+        if (first == segments.Count || segments[first].FirstUtcMs > end) yield break;
+        int last = first;
+        while (last + 1 < segments.Count && segments[last + 1].FirstUtcMs <= end) last++;
+        // 同次扫描复用连接，每段仍独立读取最新修订号。游标可能长时间空闲，不能占用连接。
+        using var revisions = resumable ? null : store.OpenRevisionConnection();
+        first = AlignedSegment(store, snapshot, first, start, ct, revisions);
+
+        const int MaxLineBytes = 16384;
+        var line = new byte[MaxLineBytes];
+        int length = 0;
+        var decoder = encoding.GetDecoder();
+        var chars = new char[encoding.GetMaxCharCount(MaxLineBytes)];
+        bool knownStart = first == 0 && !snapshot.Evicted && !snapshot.Missing;
+        bool splitLine = false;
+        long time = 0;
+        string recordId = "";
+        bool InRange(long utcMs) => utcMs >= start && utcMs <= end;
+
+        string Decode(bool flush)
+        {
+            int count = decoder.GetChars(line, 0, length, chars, 0, flush);
+            return new string(chars, 0, count);
+        }
+
+        for (int s = first; s < segments.Count; s++)
+        {
+            // 末段之后只补齐已命中的尾行，不把补读字节计入流量统计。
+            if (s > last && (length == 0 || !InRange(time))) yield break;
+            foreach (var record in store.ReadStrictSegment(snapshot, s, ct, revisions))
+            {
+                var data = record.Data;
+                if (InRange(record.UtcMs)) onRawRecord?.Invoke(record.UtcMs, data.Length);
                 if (record.Direction != 0) continue;
-                for (int i = 0; i < record.Data.Length; i++)
+                int i = 0;
+                // 区间外的整行不需要解码，也不为它们创建字符串和 ID。
+                if (!InRange(record.UtcMs) && (length == 0 || !InRange(time)))
                 {
-                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
-                    byte value = record.Data[i];
-                    if (line.Length == 0)
+                    int lf = Array.LastIndexOf(data, (byte)'\n');
+                    if (lf >= 0)
                     {
-                        time = record.UtcMs;
-                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
-                    }
-                    if (value == (byte)'\n')
-                    {
-                        yield return new(time, DecodeFragment(true).TrimEnd('\r'))
-                        {
-                            RecordId = recordId,
-                            Complete = knownStart && !splitLine
-                        };
-                        line.SetLength(0);
+                        i = lf + 1;
+                        length = 0;
                         knownStart = true;
                         splitLine = false;
-                        continue;
+                        decoder.Reset();
                     }
-                    if (line.Length >= MaxLineBytes)
+                }
+                while (i < data.Length)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (length == 0)
                     {
-                        // Keep fragments bounded without flushing pending multibyte bytes.
-                        yield return new(time, DecodeFragment(false))
-                        {
-                            RecordId = recordId, Complete = false
-                        };
-                        line.SetLength(0);
-                        splitLine = true;
+                        if (s > last) yield break;
                         time = record.UtcMs;
-                        recordId = $"{record.SegmentId:N}:{record.FileOffset}:{i}";
+                        recordId = InRange(time) ? $"{record.SegmentId:N}:{record.FileOffset}:{i}" : "";
                     }
-                    line.WriteByte(value);
+                    int take = Math.Min(data.Length - i, MaxLineBytes - length);
+                    int newline = Array.IndexOf(data, (byte)'\n', i, take);
+                    if (newline >= 0) take = newline - i;
+                    Buffer.BlockCopy(data, i, line, length, take);
+                    length += take;
+                    i += take;
+                    if (i == data.Length) continue;
+
+                    // 达到上限时先看下一个字节。恰好 16 KiB 后接 LF 仍是一条完整行。
+                    bool ended = data[i] == (byte)'\n';
+                    if (InRange(time))
+                    {
+                        var text = Decode(ended);
+                        yield return new(time, ended ? text.TrimEnd('\r') : text)
+                        {
+                            RecordId = recordId, Complete = ended && knownStart && !splitLine
+                        };
+                    }
+                    else if (!ended) decoder.GetChars(line, 0, length, chars, 0, false);
+                    else decoder.Reset();
+                    length = 0;
+                    splitLine = !ended;
+                    if (ended) { knownStart = true; i++; }
                 }
             }
-            if (line.Length > 0)
-                yield return new(time, DecodeFragment(true))
-                { RecordId = recordId, Complete = false };
+        }
+        if (length > 0 && InRange(time))
+            yield return new(time, Decode(true)) { RecordId = recordId, Complete = false };
+    }
+
+    /// <summary>按回溯窗口的行首时间筛选，包含起止毫秒。不能先按串口接收块截断数据。</summary>
+    public static IEnumerable<Line> ReadForExport(MappingRuntime mapping, Range range, long start, long end,
+        CancellationToken ct, ReplayLineIndex? index = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (range.Snapshot?.Segments is not { Count: > 0 } segments ||
+            range.CaptureGeneration != StorageIdentity(mapping))
+            throw new IOException("日志存储已变更，请重新导出");
+
+        // 分段按起始时间排列。起点从候选分段之前的完整换行处解码；
+        // 即使接收时间在段内回退，也不能在遇到第一条超时记录时就停。
+        int first = 0;
+        while (first < segments.Count && segments[first].LastUtcMs < start) first++;
+        if (first == segments.Count || segments[first].FirstUtcMs > end) yield break;
+        long stopAfter = end;
+        for (int i = first; i < segments.Count && segments[i].FirstUtcMs <= end; i++)
+            stopAfter = Math.Max(stopAfter, segments[i].LastUtcMs);
+
+        var source = first > 0 && index?.Matches(range, mapping.Config.DataLog) == true
+            ? ReadIndexed(mapping, range, index.BeforeSegment(first), ct)
+            : Read(mapping, long.MinValue, long.MaxValue, ct, snapshot: range.Snapshot);
+        foreach (var line in source)
+        {
+            if (line.UtcMs > stopAfter) yield break;
+            if (line.UtcMs >= start && line.UtcMs <= end) yield return line;
         }
     }
 
-    /// <summary>存在分段数据覆盖的本地日期（升序去重），供导出对话框的日期下拉使用。</summary>
-    public static IReadOnlyList<DateTime> GetDatesWithData(MappingRuntime mapping)
+    public static IReadOnlyList<DateTime> GetDatesWithData(MappingRuntime mapping) =>
+        GetDatesWithData(GetRange(mapping));
+
+    /// <summary>导出对话框的日期、起止时间和实际读取使用同一份分段清单。</summary>
+    public static IReadOnlyList<DateTime> GetDatesWithData(Range range)
     {
-        var range = GetRange(mapping);
-        if (range.Earliest is null || range.Latest is null) return [];
-        var store = Open(mapping, out var owned);
-        if (store is null) return [];
-        try
+        if (range.Snapshot is null) return [];
+        var days = new SortedSet<DateTime>();
+        foreach (var segment in range.Snapshot.Segments)
         {
-            var days = new SortedSet<DateTime>();
-            foreach (var segment in store.GetSegments(range.Earliest.Value, range.Latest.Value))
-            {
-                var start = DateTimeOffset.FromUnixTimeMilliseconds(segment.FirstUtcMs).LocalDateTime.Date;
-                var end = DateTimeOffset.FromUnixTimeMilliseconds(segment.LastUtcMs).LocalDateTime.Date;
-                for (var day = start; day <= end; day = day.AddDays(1)) days.Add(day);
-            }
-            return [.. days];
+            var start = DateTimeOffset.FromUnixTimeMilliseconds(segment.FirstUtcMs).LocalDateTime.Date;
+            var end = DateTimeOffset.FromUnixTimeMilliseconds(segment.LastUtcMs).LocalDateTime.Date;
+            for (var day = start; day <= end; day = day.AddDays(1)) days.Add(day);
         }
-        finally { if (owned) store.Dispose(); }
+        return [.. days];
     }
 
     /// <summary>GUI 日志回溯分页结果。
@@ -476,14 +552,6 @@ public static class ReplayQuery
         {
             ct.ThrowIfCancellationRequested();
             long start = Math.Max(earliest, end - Math.Min(span, end - earliest));
-            if (strict && range.Snapshot is { } snapshot)
-            {
-                // Jump over empty time spans using the captured index.
-                var candidates = snapshot.Segments.Where(x => x.FirstUtcMs <= end).ToArray();
-                if (candidates.Length == 0) return [];
-                var nearest = candidates.Max(x => Math.Min(end, x.LastUtcMs));
-                if (nearest < start) start = Math.Max(earliest, nearest - span);
-            }
             var lines = new Queue<Line>(Math.Min(count, 4096));
             foreach (var line in Read(mapping, start, end, ct, strict: strict, snapshot: range.Snapshot))
             {
@@ -492,7 +560,18 @@ public static class ReplayQuery
                 lines.Enqueue(line);
             }
             if (lines.Count >= count || start == earliest) return lines.ToArray();
-            span = Math.Min(end - earliest, Math.Max(end - start, span) > long.MaxValue / 4 ? long.MaxValue : Math.Max(end - start, span) * 4);
+            span = Math.Min(end - earliest, span > long.MaxValue / 4 ? long.MaxValue : span * 4);
+            if (strict && range.Snapshot is { } snapshot)
+            {
+                // 下一次至少覆盖一个更早的分段，避免在空档内反复读取相同的尾部。
+                long previous = earliest;
+                foreach (var segment in snapshot.Segments)
+                {
+                    if (segment.FirstUtcMs >= start) break;
+                    previous = Math.Max(previous, Math.Min(start - 1, segment.LastUtcMs));
+                }
+                span = Math.Max(span, end - previous);
+            }
         }
     }
 
@@ -541,7 +620,23 @@ public static class ReplayQuery
         }
     }
 
-    public static string Format(Line line, bool timestamp) => timestamp
-        ? $"[{DateTimeOffset.FromUnixTimeMilliseconds(line.UtcMs).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}] {line.Text}"
-        : line.Text;
+    private static string WithTimestamp(long utcMs, string text) =>
+        $"[{DateTimeOffset.FromUnixTimeMilliseconds(utcMs).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}] {text}";
+
+    public static string Format(Line line, bool timestamp) =>
+        timestamp ? WithTimestamp(line.UtcMs, line.Text) : line.Text;
+
+    // 仅回溯终端及其搜索使用。文件导出和 HTTP 返回值不应包含额外的光标指令。
+    public static string FormatForTerminal(Line line, bool timestamp)
+    {
+        if (!timestamp || !line.Text.Contains('\r')) return Format(line, timestamp);
+
+        // 部分设备用 LF CR 换行。按 LF 分行后，下一行开头的 CR 不能覆盖时间戳。
+        var text = line.Text.TrimStart('\r');
+        if (!text.Contains('\r')) return WithTimestamp(line.UtcMs, text);
+
+        // 行内 CR 仍用于进度等覆写，使用 xterm 的 CHA 定位到正文首列（从 1 开始）。
+        var prefix = WithTimestamp(line.UtcMs, "");
+        return prefix + text.Replace("\r", $"\x1b[{prefix.Length + 1}G");
+    }
 }

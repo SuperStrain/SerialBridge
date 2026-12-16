@@ -352,6 +352,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
+                time_basis = "line_start",
+                raw_bytes_time_basis = "received",
                 relative_time_max_days = 365,
                 max_search_terms = 16,
                 max_keyword_utf8_bytes = MaxKeywordBytes,
@@ -711,7 +713,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
         int before = int.TryParse(q["before_lines"], out var beforeCount) ? Math.Clamp(beforeCount, 0, 100) : 0;
         int after = int.TryParse(q["after_lines"], out var afterCount) ? Math.Clamp(afterCount, 0, 100) : 0;
-        bool onlyCount = q["count_only"] is "1" or "true";
+        bool onlyCount = path.EndsWith("/search") && q["count_only"] is "1" or "true";
         if (onlyCount) before = after = 0;
         bool descending = q["order"] == "desc";
         HistoryCursor cursor;
@@ -744,14 +746,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, AuthToken = authToken, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true, snapshot: available.Snapshot), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
+                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)),
+                    lifetime.Token, strict: true, snapshot: available.Snapshot, resumable: true),
+                    match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
             };
         }
 
         int limit = int.TryParse(q["limit"], out var n) ? Math.Clamp(n, 1, 2000) : 500;
         int cap = int.TryParse(q["max_bytes"], out var b) ? Math.Clamp(b, 4096, MaxResponseBytes) : MaxResponseBytes;
         bool timestamp = q["timestamp"] is "1" or "true";
-        bool countOnly = q["count_only"] is "1" or "true";
         var rows = new List<object>();
         long matches = 0;
         int maxMatches = int.TryParse(q["max_matches"], out var mm) ? Math.Clamp(mm, 1, 1000000) : 1000000;
@@ -777,7 +780,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 var line = selected.Line;
                 if (!selected.Emit) { cursor.Pending = null; continue; }
                 if (selected.IsMatch && matches >= maxMatches) { reason = "match_limit"; break; }
-                if (countOnly) { if (selected.IsMatch) matches++; cursor.Pending = null; continue; }
+                if (onlyCount) { if (selected.IsMatch) matches++; cursor.Pending = null; continue; }
                 var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete,
                     text = line.Text, is_match = selected.IsMatch, text_with_timestamp = timestamp ? ReplayQuery.Format(line, true) : null };
                 int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
@@ -908,11 +911,18 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 if (id is null && !long.TryParse(q["utc_ms"], out time))
                 { await json(new { error = "anchor_required" }, 400); return; }
                 int before = Limit("before_lines", 20), afterLimit = Limit("after_lines", 20);
-                // 时间锚点不必从最早正扫全库：在锚点前的有限窗口内找 before 行，
-                // 不足时按 4 倍回扩（分段清单可跳过空档），直至覆盖到最早。
-                // ID 定位仍从最早扫描（保留跨块行的完整解码路径）。
+                // ID 包含行首所在分段。从该段附近寻找锚点，前置行不足才回扩。
                 if (available.Earliest is long start && available.Latest is long end)
                 {
+                    if (id is not null)
+                    {
+                        if (id.Length < 33 || id[32] != ':' || !Guid.TryParseExact(id.AsSpan(0, 32), "N", out var segmentId) ||
+                            available.Snapshot?.Segments.FirstOrDefault(s => s.Id == segmentId) is not { } segment)
+                        { await json(new { error = "record_not_found" }, 404); return; }
+                        time = segment.FirstUtcMs;
+                    }
+                    if (time > end) { await json(new { error = "record_not_found" }, 404); return; }
+                    time = Math.Max(start, time);
                     long lookback = 60_000;
                     while (true)
                     {
@@ -921,13 +931,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                         found = false;
                         anchorIndex = -1;
                         var preceding = new Queue<ReplayQuery.Line>();
-                        long scanStart = start;
-                        if (id is null)
-                        {
-                            scanStart = Math.Max(start, time - lookback);
-                            if (before == 0 && mapping.Config.DataLog.Format == SerialBridge.Core.Models.DataLogFormat.Hex)
-                                scanStart = Math.Max(scanStart, time);
-                        }
+                        long scanStart = before == 0 ? time : Math.Max(start, time - lookback);
                         int after = afterLimit;
                         foreach (var line in ReplayQuery.Read(mapping, scanStart, end, ct, strict: true, snapshot: available.Snapshot))
                         {
@@ -954,9 +958,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                                 if (--after == 0) break;
                             }
                         }
-                        // 命中且前置行凑满（或已扫到最早/ID 定位）即完成；否则回扩重试
-                        if (found && (id is not null || preceding.Count >= before || scanStart <= start)) break;
-                        if (scanStart <= start) break;
+                        if (!found || preceding.Count >= before || scanStart <= start) break;
                         lookback = lookback > (time - start) / 4 ? time - start + 1 : lookback * 4;
                     }
                 }
@@ -1012,8 +1014,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         else
         {
-            foreach (var line in rows)
+            // tail 的预算从最新行开始分配，最终仍按时间正序返回连续的尾部。
+            for (int i = rows.Count - 1; i >= 0; i--)
             {
+                var line = rows[i];
                 var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete, text = line.Text };
                 int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
                 if (records.Count >= budget || bytes + size > maxBytes - 2048)
@@ -1021,6 +1025,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 records.Add(row);
                 bytes += size;
             }
+            records.Reverse();
         }
         await json(new
         {
@@ -1104,7 +1109,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             persisted_dropped_bytes = available.DroppedBytes,
             loss_intervals = (available.Snapshot?.LossIntervals ?? Array.Empty<SerialBridge.Core.Capture.ReplaySegmentIndex.Loss>()).Where(l => l.FirstUtcMs <= end && l.LastUtcMs >= start)
                 .Select(l => new { first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs, blocks = l.Blocks, bytes = l.Bytes }),
-            counting_method = "complete_lines; literal keyword matches counted once per line; inclusive requested range"
+            counting_method = "complete_lines; literal keyword matches counted once per line; inclusive line start time; raw bytes by receive time"
         }, 200);
     }
 
