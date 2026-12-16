@@ -37,8 +37,7 @@
 <script src="addon-fit.js"></script>
 <script>
   // SerialBridge 内嵌终端：xterm.js 渲染 + 双向桥
-  // C# → JS: window.writeB64(base64) 写入设备输出
-  // JS → C#: 按键经 term.onData -> postMessage(文本)；二进制经 writeB64 也可反向
+  // 宿主按批发送原始字节，按键仍由 term.onData 立即发送。
   const fitAddon = new FitAddon.FitAddon();
   const term = new Terminal({
     fontFamily: 'Consolas, "Cascadia Mono", monospace',
@@ -399,20 +398,29 @@
   });
 
   // 设备输出（base64 承载原始字节）
-  window.writeB64 = function (b64) {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    term.write(bytes, () => {
-      if (findBar.classList.contains('visible')) {
-        // Rebuild lazily on navigation; avoid rescanning thousands of rows
-        // for every incoming UART packet.
-        findDirty = true;
-        findCount.textContent = '…';
+  window.chrome.webview.addEventListener('message', ({ data: m }) => {
+    if (m?.type !== 'output') return;
+    const complete = () => {
+      try {
+        if (m.clear) window.clearTerm();
+        else if (!findDirty && findBar.classList.contains('visible')) {
+          findDirty = true;
+          findCount.textContent = '…';
+        }
+        scheduleScrollStateUpdate();
+      } finally {
+        window.chrome.webview.postMessage({ type: 'outputRendered', version: m.version });
       }
-      updateScrollState();
-    });
-  };
+    };
+    if (!m.bytes) return complete();
+    const bin = atob(m.bytes);
+    const offset = m.gap ? 1 : 0;
+    const bytes = new Uint8Array(bin.length + offset);
+    // 仅在显示队列溢出时用 CAN 终止残缺的控制序列，不向设备发送。
+    if (m.gap) bytes[0] = 0x18;
+    for (let i = 0; i < bin.length; i++) bytes[i + offset] = bin.charCodeAt(i);
+    term.write(bytes, complete);
+  });
 
   // 供自动化/测试使用：等价于按键输入
   window.sendText = function (text) { term.input(text); };

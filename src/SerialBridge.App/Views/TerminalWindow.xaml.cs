@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using SerialBridge.App.Services;
 using SerialBridge.App.ViewModels;
@@ -35,6 +36,14 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
     private CancellationTokenSource? _commandBarCancellation;
     private Task? _initializationTask;
     private bool _ready;
+    private readonly TerminalOutputBuffer _output = new();
+    private readonly DispatcherTimer _flushTimer = new(DispatcherPriority.Background)
+        { Interval = TimeSpan.FromMilliseconds(12) };
+    private readonly DispatcherTimer _statusTimer = new(DispatcherPriority.Background)
+        { Interval = TimeSpan.FromMilliseconds(200) };
+    private int _outputVersion;
+    private long? _sentAt;
+    private long _skippedBytes;
 
     /// <summary>Chromium 焦点落位是异步的：给 IME 线程挂接留出短重试窗口。</summary>
     private const int ImeBridgeRetryCount = 8;
@@ -102,6 +111,15 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         _session = session;
         _viewModel = new TerminalViewModel(session);
         DataContext = _viewModel;
+        _flushTimer.Tick += (_, _) => FlushOutput(flush: true);
+        _statusTimer.Tick += (_, _) =>
+        {
+            _viewModel.RefreshCounters();
+            if (!_ready) return;
+            OutputWarning.Text = _sentAt is long sent && Environment.TickCount64 - sent > 30_000
+                ? "等待终端响应…"
+                : _skippedBytes == 0 ? "" : $"显示过载，已跳过 {MappingViewModel.FormatBytes(_skippedBytes)}";
+        };
 
         Loaded += (_, _) =>
             _initializationTask ??= InitializeWebViewAsync(_lifetime.Token);
@@ -143,6 +161,8 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         if (e.Cancel) return;
 
         _lifetime.BeginClose();
+        _flushTimer.Stop();
+        _statusTimer.Stop();
         TerminalWindowPresentation.HideForClose(
             isCancelled: false,
             () => Web.Visibility = Visibility.Hidden,
@@ -209,13 +229,15 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
             }
 
             _ready = true;
+            _sentAt = null;
             TerminalWindowPresentation.RevealBrowser(
                 () => Web.Visibility = Visibility.Visible,
                 () => TerminalLoadingHost.Visibility = Visibility.Collapsed);
             Web.Focus();
             AttachImeBridgeWithRetry();
-            // 回放最近输出：从打开时刻起的数据会实时写入，无需回放
-            _viewModel.NoteReceived(0); // Refresh the real transport state, including remote disconnects.
+            _viewModel.RefreshStatus();
+            _statusTimer.Start();
+            FlushOutput(flush: true); // 包括 WebView 初始化期间收到的输出。
         });
     }
 
@@ -424,7 +446,9 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnClearScreen(object sender, System.Windows.RoutedEventArgs e)
     {
-        if (_ready) _ = Web.ExecuteScriptAsync("window.clearTerm()");
+        if (!_ready) return;
+        _output.RequestClear();
+        FlushOutput(flush: true);
     }
 
     // ---------- 自绘标题栏 ----------
@@ -463,6 +487,11 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
             var root = message.RootElement;
             switch (root.GetProperty("type").GetString())
             {
+                case "outputRendered":
+                    if (_sentAt is null || root.GetProperty("version").GetInt32() != _outputVersion) break;
+                    _sentAt = null;
+                    FlushOutput(flush: false);
+                    break;
                 case "copy":
                     var selection = root.GetProperty("text").GetString();
                     if (!string.IsNullOrEmpty(selection)) Clipboard.SetText(selection);
@@ -479,8 +508,8 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
                     var bytes = Encoding.UTF8.GetBytes(text);
                     if (!_session.Send(bytes))
                         _viewModel.StateText = "连接已断开或发送队列已满，输入未发送";
-                    else
-                        _viewModel.NoteSent(bytes.Length);
+                    else if (_viewModel.StateText != "已连接")
+                        _viewModel.RefreshStatus();
                     break;
             }
         }
@@ -491,17 +520,43 @@ public partial class TerminalWindow : Wpf.Ui.Controls.FluentWindow
         }
     }
 
-    // 设备输出 → xterm
+    // 本机串口和远端 TCP 共用显示队列。不要在接收回调中编码或等待 UI。
     private void OnDeviceData(byte[] bytes)
     {
         if (_lifetime.IsClosing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
-        var b64 = Convert.ToBase64String(bytes);
-        Dispatcher.BeginInvoke(() =>
+        if (_output.Enqueue(bytes))
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () => FlushOutput(flush: false));
+    }
+
+    private void FlushOutput(bool flush)
+    {
+        if (!_ready || _lifetime.IsClosing || _sentAt is not null) return;
+        var bytes = _output.Read(flush, out var defer, out var clear, out var skipped);
+        if (defer)
         {
-            if (!_ready || _lifetime.IsClosing) return;
-            _ = Web.ExecuteScriptAsync($"window.writeB64('{b64}')");
-            _viewModel.NoteReceived(bytes.Length);
-        });
+            _flushTimer.Start();
+            return;
+        }
+        _flushTimer.Stop();
+        if (bytes is null) return;
+
+        // JsonSerializer 将 byte[] 编为 Base64。必须等 xterm.write 的回调，不能仅等脚本返回。
+        _skippedBytes += skipped;
+        _sentAt = Environment.TickCount64;
+        try
+        {
+            Web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new
+            {
+                type = "output", version = ++_outputVersion, bytes, clear, gap = skipped > 0
+            }));
+        }
+        catch (Exception ex)
+        {
+            _sentAt = null;
+            _ready = false;
+            OutputWarning.Text = "显示失败，请重新打开终端";
+            OutputWarning.ToolTip = ex.Message;
+        }
     }
 }
 

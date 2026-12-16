@@ -90,12 +90,19 @@
         <!-- 工具条：状态 + 流量 + 清屏 -->
         <Border Grid.Row="1" Background="#181825" Padding="14,4,14,10">
             <Grid>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <DockPanel Margin="0,0,8,0" VerticalAlignment="Center">
                     <ui:SymbolIcon Symbol="ChatMultiple24" FontSize="15" Foreground="#89B4FA" />
                     <TextBlock Margin="8,0,0,0" VerticalAlignment="Center" FontSize="13"
                                Foreground="#DCD7CF" Text="{Binding StateText}" />
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="OutputWarning" Margin="8,0,0,0" VerticalAlignment="Center"
+                               FontSize="12" Foreground="#FAB387" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                </DockPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <TextBlock VerticalAlignment="Center" Margin="0,0,14,0" FontSize="12"
                                Foreground="#9399B2">
                         <Run Text="↑ " /><Run Text="{Binding TxText, Mode=OneWay}" />
