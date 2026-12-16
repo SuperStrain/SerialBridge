@@ -911,11 +911,18 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 if (id is null && !long.TryParse(q["utc_ms"], out time))
                 { await json(new { error = "anchor_required" }, 400); return; }
                 int before = Limit("before_lines", 20), afterLimit = Limit("after_lines", 20);
-                // 时间锚点不必从最早正扫全库：在锚点前的有限窗口内找 before 行，
-                // 不足时按 4 倍回扩（分段清单可跳过空档），直至覆盖到最早。
-                // ID 定位仍从最早扫描（保留跨块行的完整解码路径）。
+                // ID 包含行首所在分段。从该段附近寻找锚点，前置行不足才回扩。
                 if (available.Earliest is long start && available.Latest is long end)
                 {
+                    if (id is not null)
+                    {
+                        if (id.Length < 33 || id[32] != ':' || !Guid.TryParseExact(id.AsSpan(0, 32), "N", out var segmentId) ||
+                            available.Snapshot?.Segments.FirstOrDefault(s => s.Id == segmentId) is not { } segment)
+                        { await json(new { error = "record_not_found" }, 404); return; }
+                        time = segment.FirstUtcMs;
+                    }
+                    if (time > end) { await json(new { error = "record_not_found" }, 404); return; }
+                    time = Math.Max(start, time);
                     long lookback = 60_000;
                     while (true)
                     {
@@ -924,13 +931,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                         found = false;
                         anchorIndex = -1;
                         var preceding = new Queue<ReplayQuery.Line>();
-                        long scanStart = start;
-                        if (id is null)
-                        {
-                            scanStart = Math.Max(start, time - lookback);
-                            if (before == 0 && mapping.Config.DataLog.Format == SerialBridge.Core.Models.DataLogFormat.Hex)
-                                scanStart = Math.Max(scanStart, time);
-                        }
+                        long scanStart = before == 0 ? time : Math.Max(start, time - lookback);
                         int after = afterLimit;
                         foreach (var line in ReplayQuery.Read(mapping, scanStart, end, ct, strict: true, snapshot: available.Snapshot))
                         {
@@ -957,9 +958,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                                 if (--after == 0) break;
                             }
                         }
-                        // 命中且前置行凑满（或已扫到最早/ID 定位）即完成；否则回扩重试
-                        if (found && (id is not null || preceding.Count >= before || scanStart <= start)) break;
-                        if (scanStart <= start) break;
+                        if (!found || preceding.Count >= before || scanStart <= start) break;
                         lookback = lookback > (time - start) / 4 ? time - start + 1 : lookback * 4;
                     }
                 }
