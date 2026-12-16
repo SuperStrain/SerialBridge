@@ -10,26 +10,27 @@ public sealed partial class ReplaySearch
     private readonly List<(long Start, long EndCount)> _blocks = [];
     private readonly string _needle;
     private readonly bool _stamp;
+    private readonly Func<IReadOnlyList<string>, CancellationToken, Task<int[]>> _countRendered;
     public ReplayLineIndex Index { get; }
     public long Count => _blocks.Count == 0 ? 0 : _blocks[^1].EndCount;
     public sealed record Hit(long Row, int Occurrence);
 
-    private ReplaySearch(ReplayLineIndex index, string needle, bool stamp)
+    private ReplaySearch(ReplayLineIndex index, string needle, bool stamp,
+        Func<IReadOnlyList<string>, CancellationToken, Task<int[]>> countRendered)
     {
         Index = index;
         _needle = needle;
         _stamp = stamp;
+        _countRendered = countRendered;
     }
 
-    // 不让设备输出的颜色和 OSC 标题序列分隔可见文本。
-    [GeneratedRegex(@"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[ -/]*[@-~])",
+    // 常见颜色序列不改变字符位置。其余控制符交给与回溯窗口相同的终端解析。
+    [GeneratedRegex(@"\x1B\[[0-9;:]*m",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
-    private static partial Regex EscapeSequences();
+    private static partial Regex Colors();
 
-    private int Occurrences(ReplayQuery.Line line)
+    private int Occurrences(string text)
     {
-        var text = ReplayQuery.Format(line, _stamp);
-        if (text.Contains('\x1b')) text = EscapeSequences().Replace(text, "");
         int count = 0, start = 0;
         while ((start = text.IndexOf(_needle, start, StringComparison.OrdinalIgnoreCase)) >= 0)
         {
@@ -39,19 +40,59 @@ public sealed partial class ReplaySearch
         return count;
     }
 
-    public static ReplaySearch Run(MappingRuntime mapping, ReplayLineIndex index, string needle, bool stamp,
+    // 计数和按序号查找共用同一条路径。只按块传递需要终端处理的行。
+    private async Task<int[]> CountBlockAsync(ReplayQuery.Line[] lines, CancellationToken ct)
+    {
+        var counts = new int[lines.Length];
+        List<string> pending = [];
+        List<int> positions = [];
+        int pendingChars = 0;
+        async Task FlushAsync()
+        {
+            var rendered = await _countRendered(pending, ct).ConfigureAwait(false);
+            if (rendered.Length != pending.Count) throw new IOException("Incomplete replay search results");
+            for (int i = 0; i < pending.Count; i++) counts[positions[i]] = rendered[i];
+            pending.Clear();
+            positions.Clear();
+            pendingChars = 0;
+        }
+
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var raw = ReplayQuery.Format(lines[i], _stamp);
+            var text = raw.Contains('\x1b') ? Colors().Replace(raw, "") : raw;
+            if (text.AsSpan().IndexOfAnyInRange('\0', '\x1f') < 0 &&
+                text.AsSpan().IndexOfAnyInRange('\x7f', '\x9f') < 0)
+                counts[i] = Occurrences(text);
+            else
+            {
+                // 单行可达 16K，限制 WebView 每次序列化的文本量。
+                if (pendingChars + raw.Length > 128 * 1024 && pending.Count > 0)
+                    await FlushAsync().ConfigureAwait(false);
+                positions.Add(i);
+                pending.Add(raw);
+                pendingChars += raw.Length;
+            }
+        }
+        if (pending.Count > 0) await FlushAsync().ConfigureAwait(false);
+        return counts;
+    }
+
+    public static async Task<ReplaySearch> RunAsync(MappingRuntime mapping, ReplayLineIndex index,
+        string needle, bool stamp, Func<IReadOnlyList<string>, CancellationToken, Task<int[]>> countRendered,
         CancellationToken ct, IProgress<int>? progress = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(needle);
-        var search = new ReplaySearch(index, needle, stamp);
+        var search = new ReplaySearch(index, needle, stamp, countRendered);
         long row = 0, hits = 0;
         int reported = 0;
-        foreach (var line in ReplayQuery.Read(mapping, long.MinValue, long.MaxValue, ct, snapshot: index.Range.Snapshot))
+        var lines = ReplayQuery.Read(mapping, long.MinValue, long.MaxValue, ct, snapshot: index.Range.Snapshot);
+        foreach (var block in lines.Chunk(BlockSize))
         {
-            hits += search.Occurrences(line);
-            row++;
-            if (row % BlockSize != 0 && row != index.Count) continue;
-            if (hits != search.Count) search._blocks.Add(((row - 1) / BlockSize * BlockSize, hits));
+            var counts = await search.CountBlockAsync(block, ct).ConfigureAwait(false);
+            hits += counts.Sum();
+            if (hits != search.Count) search._blocks.Add((row, hits));
+            row += block.Length;
             int percent = (int)(row * 100 / Math.Max(1, index.Count));
             if (percent > reported) progress?.Report(reported = percent);
         }
@@ -59,7 +100,7 @@ public sealed partial class ReplaySearch
         return search;
     }
 
-    public Hit Find(MappingRuntime mapping, long ordinal, CancellationToken ct)
+    public async Task<Hit> FindAsync(MappingRuntime mapping, long ordinal, CancellationToken ct)
     {
         if (ordinal < 0 || ordinal >= Count) throw new ArgumentOutOfRangeException(nameof(ordinal));
         int lo = 0, hi = _blocks.Count - 1;
@@ -71,9 +112,9 @@ public sealed partial class ReplaySearch
         }
         long row = _blocks[lo].Start;
         long remaining = ordinal - (lo == 0 ? 0 : _blocks[lo - 1].EndCount);
-        foreach (var line in Index.Read(mapping, row, BlockSize, ct))
+        var block = Index.Read(mapping, row, BlockSize, ct).ToArray();
+        foreach (var hits in await CountBlockAsync(block, ct).ConfigureAwait(false))
         {
-            var hits = Occurrences(line);
             if (remaining < hits) return new Hit(row, (int)remaining);
             remaining -= hits;
             row++;

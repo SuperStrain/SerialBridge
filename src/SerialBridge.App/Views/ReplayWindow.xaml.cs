@@ -172,12 +172,24 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                 case "search":
                     _ = SearchAsync(root.GetProperty("text").GetString() ?? "", root.GetProperty("id").GetInt32());
                     break;
+                case "renderCounts":
+                    if (root.GetProperty("batch").GetInt32() == _renderBatch)
+                    {
+                        _renderCounts?.TrySetResult(root.GetProperty("counts").EnumerateArray()
+                            .Select(value => value.GetInt32()).ToArray());
+                        _renderCounts = null;
+                    }
+                    break;
                 case "findHit":
                     _ = SeekAsync(0, root.GetProperty("id").GetInt32(), root.GetProperty("ordinal").GetInt64());
                     break;
                 case "historyRendered":
-                    if (root.GetProperty("version").GetInt32() == _historyVersion)
-                        _historyRendered?.TrySetResult();
+                    var version = root.GetProperty("version").GetInt32();
+                    if (version != _historyVersion) break;
+                    _historyRendered?.TrySetResult();
+                    // 先确认写入，翻页/定位才能释放分页锁。溢出恢复随同一次渲染排队。
+                    if (root.GetProperty("overflow").GetBoolean())
+                        await HandleBufferOverflowAsync(version, root.GetProperty("keepStart").GetBoolean());
                     break;
                 case "viewportTime":
                     _viewportUtcMs = root.TryGetProperty("utcMs", out var utcEl) &&
@@ -187,15 +199,6 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
                         root.TryGetProperty("localRow", out var local) && local.GetInt32() >= 0)
                         RowPosition.Text = $"第 {Math.Min(index.Count, start + local.GetInt32() + 1):N0} 行 / 共 {index.Count:N0} 行";
                     UpdateCaptureStatus();
-                    break;
-                case "bufferPressure":
-                    // 压力裁剪也必须同步锚点和页面，不单独修改宿主列表。
-                    await HandleBufferOverflowAsync();
-                    break;
-                case "bufferOverflow":
-                    // xterm buffer 已达 scrollback 上限并淘汰前部物理行：
-                    // 裁剪宿主逻辑窗口头部使两端一致，然后整体重设 xterm buffer
-                    _ = HandleBufferOverflowAsync();
                     break;
                 case "pasteFind":
                     var clip = "";
@@ -483,15 +486,32 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
             await SendSetHistoryAsync(_history, new { shift = -trim, step = 3 });
     }
 
-    private async Task HandleBufferOverflowAsync()
+    private async Task HandleBufferOverflowAsync(int version, bool keepStart)
     {
-        if (_pageCts is not null || _history.Count <= ChunkLines) return;
-        _history.RemoveRange(0, ChunkLines);
-        _windowStart += ChunkLines;
-        _hasMoreOlder = true;
-        await SendSetHistoryAsync(_history, "keep");
-        await SyncOverviewAsync();
-        UpdateCaptureStatus();
+        await _pageGate.WaitAsync();
+        try
+        {
+            // 排队期间若已换页，新渲染有自己的溢出状态，不能再按旧通知裁剪。
+            if (!_webViewReady || _clearing || version != _historyVersion || _history.Count < 2) return;
+            int trim = Math.Min(ChunkLines, _history.Count / 2);
+            if (keepStart)
+            {
+                // 向上翻页时保留刚读出的历史，否则长行会让回顶永远停在同一页。
+                _history.RemoveRange(_history.Count - trim, trim);
+                _tailPending = false;
+                _hasMoreNewer = true;
+            }
+            else
+            {
+                _history.RemoveRange(0, trim);
+                _windowStart += trim;
+                _hasMoreOlder = true;
+            }
+            await SendSetHistoryAsync(_history, keepStart ? "top" : "keep");
+            await SyncOverviewAsync();
+            UpdateCaptureStatus();
+        }
+        finally { _pageGate.Release(); }
     }
 
     // ---------- 与页面的桥接 ----------

@@ -61,7 +61,7 @@
     convertEol: false,        // 历史文本由宿主统一转 \r\n
     // 10 倍余量（200000 物理行 ≈ 40MB）：宿主逻辑行上限 20000，
     // 长行折行比可达 10:1。ensureScrollback() 在每次写入前动态扩容，
-    // 超过 280000 时通知宿主裁剪窗口头部（缓冲压力消息），不会静默淘汰。
+    // 物理行溢出时随本次渲染回执通知宿主裁剪窗口。
     scrollback: 200000,
     allowProposedApi: true,
     theme: {
@@ -171,7 +171,46 @@
     searchTimer = setTimeout(() => send({ type: 'search', text, id }), delay);
   }
 
-  // 全文计数由宿主完成。这里只为当前窗口的可见字符换算 xterm 单元格坐标。
+  // translateToString(true) 去掉行末空单元格，保留实际写入的空格和制表符留下的间隙。
+  function visibleLine(buffer, first, end) {
+    let text = '';
+    for (let r = first; r < end; r++) text += buffer.getLine(r).translateToString(true);
+    return text.toLowerCase();
+  }
+
+  function* occurrences(text, needle) {
+    if (!needle) return;
+    let at = 0;
+    while ((at = text.indexOf(needle, at)) !== -1) {
+      yield at;
+      at += needle.length;
+    }
+  }
+
+  // 只有包含控制符的行需要离屏解析。按当前列宽写入，不触碰用户的视口和选择。
+  function countRendered({ id, batch, needle, lines }) {
+    if (id !== searchId) return;
+    needle = needle.toLowerCase();
+    const scratch = new Terminal({ cols: term.cols, rows: 2, scrollback: 20000 });
+    const counts = [];
+    lines.forEach((text, i) => {
+      scratch.write((i ? '\r\n' : '') + text, () => {
+        const buffer = scratch.buffer.active;
+        const last = buffer.baseY + buffer.cursorY;
+        let first = last;
+        while (first > 0 && buffer.getLine(first).isWrapped) first--;
+        let count = 0;
+        for (const _ of occurrences(visibleLine(buffer, first, last + 1), needle)) count++;
+        counts.push(count);
+        if (counts.length === lines.length) {
+          send({ type: 'renderCounts', batch, counts });
+          queueMicrotask(() => scratch.dispose());
+        }
+      });
+    });
+  }
+
+  // 与离屏计数使用同一可见文本，再把命中位置换算为 xterm 单元格坐标。
   function refreshFind() {
     matches = [];
     selectedMatch = -1;
@@ -184,37 +223,30 @@
     let logical = 0;
     for (let row = 0; row < buffer.length; logical++) {
       const firstRow = row;
-      let text = '';
-      do {
-        text += buffer.getLine(row)?.translateToString(true) || '';
-        row++;
-      } while (row < buffer.length && buffer.getLine(row)?.isWrapped);
+      do { row++; } while (row < buffer.length && buffer.getLine(row)?.isWrapped);
       const target = searchTarget?.local === logical;
       if (matches.length >= MAX_HIGHLIGHTS && !target) {
         if (!searchTarget || logical > searchTarget.local) break;
         continue;
       }
-      if (!text.toLowerCase().includes(needle)) continue;
+      const text = visibleLine(buffer, firstRow, row);
+      if (!text.includes(needle)) continue;
       const cells = [];
-      let folded = '';
       for (let r = firstRow; r < row; r++) {
         const line = buffer.getLine(r);
-        for (let c = 0; c < line.length; c++) {
+        let remaining = line.translateToString(true).length;
+        for (let c = 0; c < line.length && remaining > 0; c++) {
           const cell = line.getCell(c);
           if (!cell || !cell.getWidth()) continue;
-          const value = (cell.getChars() || ' ').toLowerCase();
-          folded += value;
-          for (let k = 0; k < value.length; k++)
+          const value = cell.getChars() || ' ';
+          remaining -= value.length;
+          const length = value.toLowerCase().length;
+          for (let k = 0; k < length; k++)
             cells.push({ row: r, column: c, width: cell.getWidth() });
         }
-        if (r + 1 < row) {
-          const trim = folded.length - folded.trimEnd().length;
-          folded = folded.slice(0, folded.length - trim);
-          cells.length -= trim;
-        }
       }
-      let start = 0, occurrence = 0, at;
-      while ((at = folded.indexOf(needle, start)) !== -1) {
+      let occurrence = 0;
+      for (const at of occurrences(text, needle)) {
         const current = target && occurrence === searchTarget.occurrence;
         if (matches.length < MAX_HIGHLIGHTS || current) {
           const a = cells[at], b = cells[at + needle.length - 1];
@@ -226,7 +258,6 @@
             width: (b.row - a.row) * term.cols + b.column - a.column + b.width });
         }
         occurrence++;
-        start = at + needle.length;
       }
     }
     renderFindDecorations();
@@ -326,8 +357,11 @@
     try { fitAddon.fit(); } catch (e) { /* 容器为 0 尺寸时忽略 */ }
   }).observe(document.getElementById('term'));
   let logicalRows = null;
-  term.onResize(() => {
+  let searchCols = term.cols;
+  term.onResize(({ cols }) => {
     logicalRows = null;
+    if (cols !== searchCols && findBar.classList.contains('visible')) startSearch(280);
+    searchCols = cols;
     restoredRow = term.buffer.active.viewportY;
     if (!loading) { refreshFind(); postViewportTime(true); }
   });
@@ -517,7 +551,9 @@
 
   window.chrome.webview.addEventListener('message', ({ data: m }) => {
     if (!m) return;
-    if (m.type === 'overview') {
+    if (m.type === 'countRendered') {
+      countRendered(m);
+    } else if (m.type === 'overview') {
       setOverview(m.count ? m : null);
       if (waitingForIndex) startSearch();
       else if (m.changed) markChanged();
@@ -579,7 +615,7 @@
 
   // 确保 scrollback 容纳当前 buffer + 写入余量：在每次写入前调用。
   // xterm.js 支持运行时修改 options.scrollback 并立即生效。
-  // 上限 300000（≈60MB），超过后由 bufferPressure 消息通知宿主裁剪。
+  // 上限 300000，超过后由宿主裁剪。
   function ensureScrollback(extraRows) {
     var cap = 300000;
     var need = term.buffer.active.length + (extraRows || 0) + 5000;
@@ -587,16 +623,15 @@
       term.options.scrollback = Math.min(need, cap);
   }
 
-  function historyRendered(version) {
+  function historyRendered(version, keepStart = false) {
     logicalRows = null;
     restoredRow = term.buffer.active.viewportY;
     loading = false;
     scheduleScrollStateUpdate();
     refreshFind(false);
     postViewportTime(true);
-    window.chrome.webview.postMessage({ type: 'historyRendered', version });
-    if (term.buffer.active.length >= term.options.scrollback)
-      window.chrome.webview.postMessage({ type: 'bufferOverflow' });
+    send({ type: 'historyRendered', version, keepStart,
+      overflow: term.buffer.active.length >= term.options.scrollback });
   }
 
   // 相邻翻页按新旧窗口重叠的逻辑行定位，长行的物理折行也计入位移。
@@ -664,7 +699,7 @@
         const target = rowOfLogicalLine(nextIndex) + wrappedOffset + scrollTop.step;
         term.scrollToLine(Math.max(0, Math.min(target, term.buffer.active.baseY)));
       } else term.scrollToBottom();
-      historyRendered(version);
+      historyRendered(version, scrollTop === 'top' || scrollTop?.shift > 0);
     });
   };
 

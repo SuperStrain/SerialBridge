@@ -12,6 +12,8 @@ public partial class ReplayWindow
     private long? _windowStart;
     private ReplaySearch? _search;
     private int _searchId;
+    private int _renderBatch;
+    private TaskCompletionSource<int[]>? _renderCounts;
 
     private void NotifyPage(object payload)
     {
@@ -101,6 +103,19 @@ public partial class ReplayWindow
         });
     }
 
+    private async Task<int[]> CountRenderedAsync(int id, string needle, IReadOnlyList<string> lines,
+        CancellationToken ct)
+    {
+        var result = new TaskCompletionSource<int[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            _renderCounts = result;
+            NotifyPage(new { type = "countRendered", id, batch = ++_renderBatch, needle, lines });
+        });
+        return await result.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+    }
+
     private async Task SearchAsync(string text, int id)
     {
         CancelSearch();
@@ -122,7 +137,8 @@ public partial class ReplayWindow
                 if (_searching == cts && !ct.IsCancellationRequested)
                     NotifyPage(new { type = "searchProgress", id, percent });
             });
-            var hits = await Task.Run(() => ReplaySearch.Run(_mapping, index, text, stamp, ct, progress), ct);
+            var hits = await Task.Run(() => ReplaySearch.RunAsync(_mapping, index, text, stamp,
+                (lines, token) => CountRenderedAsync(id, text, lines, token), ct, progress), ct);
             ct.ThrowIfCancellationRequested();
             _search = hits;
             NotifyPage(new { type = "searchDone", id, count = hits.Count, changed = index != _index });
@@ -158,7 +174,7 @@ public partial class ReplayWindow
                 ReplaySearch.Hit? hit = null;
                 if (id.HasValue)
                 {
-                    hit = await Task.Run(() => search!.Find(_mapping, ordinal, ct), ct);
+                    hit = await Task.Run(() => search!.FindAsync(_mapping, ordinal, ct), ct);
                     row = hit.Row;
                 }
                 ct.ThrowIfCancellationRequested();
