@@ -552,14 +552,6 @@ public static class ReplayQuery
         {
             ct.ThrowIfCancellationRequested();
             long start = Math.Max(earliest, end - Math.Min(span, end - earliest));
-            if (strict && range.Snapshot is { } snapshot)
-            {
-                // Jump over empty time spans using the captured index.
-                var candidates = snapshot.Segments.Where(x => x.FirstUtcMs <= end).ToArray();
-                if (candidates.Length == 0) return [];
-                var nearest = candidates.Max(x => Math.Min(end, x.LastUtcMs));
-                if (nearest < start) start = Math.Max(earliest, nearest - span);
-            }
             var lines = new Queue<Line>(Math.Min(count, 4096));
             foreach (var line in Read(mapping, start, end, ct, strict: strict, snapshot: range.Snapshot))
             {
@@ -568,7 +560,18 @@ public static class ReplayQuery
                 lines.Enqueue(line);
             }
             if (lines.Count >= count || start == earliest) return lines.ToArray();
-            span = Math.Min(end - earliest, Math.Max(end - start, span) > long.MaxValue / 4 ? long.MaxValue : Math.Max(end - start, span) * 4);
+            span = Math.Min(end - earliest, span > long.MaxValue / 4 ? long.MaxValue : span * 4);
+            if (strict && range.Snapshot is { } snapshot)
+            {
+                // 下一次至少覆盖一个更早的分段，避免在空档内反复读取相同的尾部。
+                long previous = earliest;
+                foreach (var segment in snapshot.Segments)
+                {
+                    if (segment.FirstUtcMs >= start) break;
+                    previous = Math.Max(previous, Math.Min(start - 1, segment.LastUtcMs));
+                }
+                span = Math.Max(span, end - previous);
+            }
         }
     }
 

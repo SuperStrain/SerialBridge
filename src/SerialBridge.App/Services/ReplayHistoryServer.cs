@@ -1014,8 +1014,10 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         }
         else
         {
-            foreach (var line in rows)
+            // tail 的预算从最新行开始分配，最终仍按时间正序返回连续的尾部。
+            for (int i = rows.Count - 1; i >= 0; i--)
             {
+                var line = rows[i];
                 var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete, text = line.Text };
                 int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
                 if (records.Count >= budget || bytes + size > maxBytes - 2048)
@@ -1023,6 +1025,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 records.Add(row);
                 bytes += size;
             }
+            records.Reverse();
         }
         await json(new
         {
