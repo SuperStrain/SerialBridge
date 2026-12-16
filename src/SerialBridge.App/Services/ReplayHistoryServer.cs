@@ -352,6 +352,8 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 query_timeout_ms = 30000,
                 regex_timeout_ms = 200,
                 read_only = true,
+                time_basis = "line_start",
+                raw_bytes_time_basis = "received",
                 relative_time_max_days = 365,
                 max_search_terms = 16,
                 max_keyword_utf8_bytes = MaxKeywordBytes,
@@ -711,7 +713,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
 
         int before = int.TryParse(q["before_lines"], out var beforeCount) ? Math.Clamp(beforeCount, 0, 100) : 0;
         int after = int.TryParse(q["after_lines"], out var afterCount) ? Math.Clamp(afterCount, 0, 100) : 0;
-        bool onlyCount = q["count_only"] is "1" or "true";
+        bool onlyCount = path.EndsWith("/search") && q["count_only"] is "1" or "true";
         if (onlyCount) before = after = 0;
         bool descending = q["order"] == "desc";
         HistoryCursor cursor;
@@ -744,14 +746,15 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             {
                 MappingId = mapping.Config.Id, AuthToken = authToken, Signature = signature, Lifetime = lifetime,
                 Start = start, End = end, Available = available,
-                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)), lifetime.Token, strict: true, snapshot: available.Snapshot), match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
+                Reader = OrderedRows(ReplayQuery.Read(mapping, start, Math.Min(end, available.Latest ?? (start - 1)),
+                    lifetime.Token, strict: true, snapshot: available.Snapshot, resumable: true),
+                    match, before, after, descending && !onlyCount, lifetime.Token).GetEnumerator()
             };
         }
 
         int limit = int.TryParse(q["limit"], out var n) ? Math.Clamp(n, 1, 2000) : 500;
         int cap = int.TryParse(q["max_bytes"], out var b) ? Math.Clamp(b, 4096, MaxResponseBytes) : MaxResponseBytes;
         bool timestamp = q["timestamp"] is "1" or "true";
-        bool countOnly = q["count_only"] is "1" or "true";
         var rows = new List<object>();
         long matches = 0;
         int maxMatches = int.TryParse(q["max_matches"], out var mm) ? Math.Clamp(mm, 1, 1000000) : 1000000;
@@ -777,7 +780,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 var line = selected.Line;
                 if (!selected.Emit) { cursor.Pending = null; continue; }
                 if (selected.IsMatch && matches >= maxMatches) { reason = "match_limit"; break; }
-                if (countOnly) { if (selected.IsMatch) matches++; cursor.Pending = null; continue; }
+                if (onlyCount) { if (selected.IsMatch) matches++; cursor.Pending = null; continue; }
                 var row = new { utc_ms = line.UtcMs, record_id = line.RecordId, complete = line.Complete,
                     text = line.Text, is_match = selected.IsMatch, text_with_timestamp = timestamp ? ReplayQuery.Format(line, true) : null };
                 int size = JsonSerializer.SerializeToUtf8Bytes(row).Length + 1;
@@ -1104,7 +1107,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             persisted_dropped_bytes = available.DroppedBytes,
             loss_intervals = (available.Snapshot?.LossIntervals ?? Array.Empty<SerialBridge.Core.Capture.ReplaySegmentIndex.Loss>()).Where(l => l.FirstUtcMs <= end && l.LastUtcMs >= start)
                 .Select(l => new { first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs, blocks = l.Blocks, bytes = l.Bytes }),
-            counting_method = "complete_lines; literal keyword matches counted once per line; inclusive requested range"
+            counting_method = "complete_lines; literal keyword matches counted once per line; inclusive line start time; raw bytes by receive time"
         }, 200);
     }
 

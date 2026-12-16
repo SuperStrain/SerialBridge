@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using SerialBridge.Core.Logging;
 
 namespace SerialBridge.Core.Capture;
@@ -320,8 +321,15 @@ public sealed class ReplaySegmentStore : IDisposable
             snapshot.Segments.Skip(segmentIndex), fileOffset);
     }
 
+    // HTTP 以分段为单位读取未按时间截断的记录。仍按快照长度和修订号严格校验。
+    internal SqliteConnection OpenRevisionConnection() => _index.OpenRevisionConnection();
+
+    internal IEnumerable<Record> ReadStrictSegment(Snapshot snapshot, int index, CancellationToken ct, SqliteConnection? revisions) =>
+        ReadCore(long.MinValue, long.MaxValue, ct, true, snapshot, [snapshot.Segments[index]], revisions: revisions);
+
     private IEnumerable<Record> ReadCore(long startUtcMs, long endUtcMs, CancellationToken ct,
-        bool strict, Snapshot? snapshot, IEnumerable<ReplaySegmentIndex.Segment>? selected, long fileOffset = 0)
+        bool strict, Snapshot? snapshot, IEnumerable<ReplaySegmentIndex.Segment>? selected, long fileOffset = 0,
+        SqliteConnection? revisions = null)
     {
         if (startUtcMs > endUtcMs) throw new ArgumentException("Invalid time range");
         IEnumerable<ReplaySegmentIndex.Segment> manifest;
@@ -350,7 +358,7 @@ public sealed class ReplaySegmentStore : IDisposable
             FileStream? handle = null;
             lock (_gate)
             {
-                if (strict && _index.Revision != revision)
+                if (strict && (revisions is null ? _index.Revision : _index.ReadRevision(revisions)) != revision)
                     throw new IOException("Replay snapshot invalidated");
                 // 已封存分段用 .seg；索引行也可能指向尚未封存的活跃分段（.pending，
                 // 由 Publish 周期写入）。封存只是重命名，两个路径都要尝试。

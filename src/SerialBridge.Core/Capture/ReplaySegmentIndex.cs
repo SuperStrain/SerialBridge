@@ -148,6 +148,14 @@ public sealed class ReplaySegmentIndex
     private long ReadMetadata(string key)
     {
         using var db = Open();
+        return ReadMetadata(db, key);
+    }
+
+    internal SqliteConnection OpenRevisionConnection() => Open();
+    internal long ReadRevision(SqliteConnection db) => ReadMetadata(db, "revision");
+
+    private long ReadMetadata(SqliteConnection db, string key)
+    {
         using var cmd = db.CreateCommand();
         if (_readOnly && !HasTable(db, "ReplayMetadata")) return 0;
         cmd.CommandText = "SELECT Value FROM ReplayMetadata WHERE Key=$key;";
