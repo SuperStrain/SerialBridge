@@ -35,6 +35,7 @@
 <button type="button" id="jumpBottom" title="回到底部并恢复日志跟随">↓ 回到底部</button>
 <script src="xterm.js"></script>
 <script src="addon-fit.js"></script>
+<script src="terminal-search.js"></script>
 <script>
   // SerialBridge 内嵌终端：xterm.js 渲染 + 双向桥
   // 宿主按批发送原始字节，按键仍由 term.onData 立即发送。
@@ -193,65 +194,9 @@
   const findBar = document.getElementById('findBar');
   const findText = document.getElementById('findText');
   const findCount = document.getElementById('findCount');
-  let matches = [];
-  let selectedMatch = -1;
-
-  // 命中项高亮：所有匹配铺半透明蓝，当前匹配叠加更强底色（配合既有选区）。
-  // 装饰挂在 marker 上，随滚动移动、随 scrollback 驱逐自动销毁；
-  // 本 xterm 构建的 DOM 渲染器不绘制装饰背景，故经 onRender 自行上色。
-  const HIGHLIGHT_ALL = '#89B4FA2E';     // ~18% 蓝
-  const HIGHLIGHT_CURRENT = '#89B4FA59'; // ~35% 蓝
-  const MAX_HIGHLIGHTS = 500;            // 防止海量命中拖垮 DOM（计数/导航不受限）
-  let matchDecorations = [];             // matchDecorations[i] = 该命中的 Decoration[]（跨折行多段）
-  let matchMarkers = [];                 // 全部 marker，统一销毁
-  function clearFindDecorations() {
-    for (const list of matchDecorations)
-      for (const d of list) { try { d.dispose(); } catch (e) { /* 已随行驱逐 */ } }
-    for (const m of matchMarkers) { try { m.dispose(); } catch (e) { /* 同上 */ } }
-    matchDecorations = [];
-    matchMarkers = [];
-  }
-  function styleMatch(index, current) {
-    const list = matchDecorations[index];
-    if (!list) return;
-    const color = current ? HIGHLIGHT_CURRENT : HIGHLIGHT_ALL;
-    for (const d of list) {
-      d.__hl = color;                       // onRender 回调读取，元素未渲染时也能生效
-      if (d.element) d.element.style.backgroundColor = color;
-    }
-  }
-  function renderFindDecorations() {
-    clearFindDecorations();
-    const buffer = term.buffer.active;
-    const cursorAbs = buffer.baseY + buffer.cursorY;
-    const count = Math.min(matches.length, MAX_HIGHLIGHTS);
-    for (let i = 0; i < count; i++) {
-      const m = matches[i];
-      const parts = [];
-      const color = i === selectedMatch ? HIGHLIGHT_CURRENT : HIGHLIGHT_ALL;
-      // 跨折行命中按缓冲行拆段（与 refreshFind 的 width 计算一致：中间行恰为 term.cols 宽）
-      let row = m.row, col = m.column, remaining = m.width;
-      while (remaining > 0 && row >= 0 && row < buffer.length && col < term.cols) {
-        const seg = Math.min(remaining, term.cols - col);
-        if (seg <= 0) break;
-        let marker;
-        try { marker = term.registerMarker(row - cursorAbs); } catch (e) { marker = undefined; }
-        if (marker) {
-          const d = term.registerDecoration({ marker, x: col, width: seg, height: 1 });
-          if (d) {
-            d.__hl = color;
-            d.onRender(el => { el.style.backgroundColor = d.__hl; });
-            parts.push(d);
-            matchMarkers.push(marker);
-          } else marker.dispose();
-        }
-        remaining -= seg;
-        row++;
-        col = 0;
-      }
-      matchDecorations.push(parts);
-    }
-  }
+  const highlights = TerminalSearch.highlights(term);
+  let results = null, selectedMatch = -1, findTimer = 0;
+  let findDirty = true;
 
   function openFind() {
     findBar.classList.add('visible');
@@ -267,110 +212,56 @@
   window.openTerminalFind = openFind;
 
   function closeFind() {
+    clearTimeout(findTimer);
     findBar.classList.remove('visible');
-    matches = [];
+    results = null;
     selectedMatch = -1;
     findDirty = true;
-    clearFindDecorations();
+    highlights.clear();
     term.clearSelection();
     term.focus();
   }
 
-  let findDirty = true;
   function refreshFind(selectFirst = true) {
-    matches = [];
-    selectedMatch = -1;
+    clearTimeout(findTimer);
     findDirty = false;
-    const needle = findText.value.toLocaleLowerCase();
-    if (needle) {
-      const buffer = term.buffer.active;
-      // Collect real characters, not xterm's empty padding cells. Wrapped
-      // buffer rows belong to one logical line and can share a match.
-      let folded = '';
-      let positions = [];
-      // Every UTF-16 code unit produced by Unicode case folding gets a
-      // corresponding original terminal-cell coordinate (e.g. İ -> i + dot).
-      function append(chars, row, column, width) {
-        for (const codepoint of chars) {
-          const lower = codepoint.toLocaleLowerCase();
-          folded += lower;
-          for (let k = 0; k < lower.length; k++)
-            positions.push({ row, column, width });
-        }
-      }
-      function scan() {
-        let start = 0;
-        let index;
-        while ((index = folded.indexOf(needle, start)) !== -1) {
-          const first = positions[index];
-          const last = positions[index + needle.length - 1];
-          if (first && last) {
-            matches.push({
-              row: first.row, column: first.column,
-              width: (last.row - first.row) * term.cols +
-                last.column - first.column + last.width
-            });
-          }
-          start = index + Math.max(needle.length, 1);
-        }
-      }
-      for (let row = 0; row < buffer.length; row++) {
-        const line = buffer.getLine(row);
-        if (!line) continue;
-        if (!line.isWrapped && positions.length) {
-          scan();
-          folded = '';
-          positions = [];
-        }
-        // Trim *only trailing* padding; blank cells within the visible
-        // range represent real on-screen spaces (tabs/cursor movement).
-        const visible = line.translateToString(true);
-        let consumed = 0;
-        for (let col = 0; col < line.length && consumed < visible.length; col++) {
-          const cell = line.getCell(col);
-          if (!cell || cell.getWidth() === 0) continue;
-          const chars = cell.getChars() || ' ';
-          // One-cell blanks still consume a character in translated text.
-          const segment = chars.slice(0, visible.length - consumed);
-          append(segment, row, col, cell.getWidth());
-          consumed += segment.length;
-        }
-      }
-      if (positions.length) scan();
-    }
-    renderFindDecorations();
-    if (matches.length && selectFirst) navigateFind(1);
-    else if (!matches.length) {
+    selectedMatch = -1;
+    results = TerminalSearch.scan(term, findText.value, { countAll: true });
+    highlights.show(results);
+    if (!results.count) {
       term.clearSelection();
       findCount.textContent = '0/0';
-    }
+    } else if (selectFirst) navigateFind(1);
   }
 
   function navigateFind(direction) {
     if (findDirty) {
-      // UART output or terminal reflow invalidated cached buffer coordinates.
-      // Rebuild without jumping back to the first hit; preserve navigation
-      // position and apply the original F3 / Shift+F3 direction afterward.
-      const previousIndex = selectedMatch;
+      // 新输出只标记失效。按下 Enter / F3 时立即应用尚未执行的搜索。
+      const previous = selectedMatch;
       refreshFind(false);
-      selectedMatch = previousIndex < 0 ? -1 :
-        Math.min(previousIndex, matches.length - 1);
+      selectedMatch = Math.min(previous, results.count - 1);
     }
-    if (!matches.length) {
-      findCount.textContent = '0/0';
-      return;
-    }
-    const previous = selectedMatch;
-    selectedMatch = (selectedMatch + direction + matches.length) % matches.length;
-    const found = matches[selectedMatch];
+    if (!results?.count) return;
+    if (selectedMatch === -1 && direction < 0) selectedMatch = 0;
+    selectedMatch = (selectedMatch + direction + results.count) % results.count;
+    const found = results.get(selectedMatch);
+    if (!found) { findDirty = true; return; }
     term.scrollToLine(found.row);
     term.select(found.column, found.row, found.width);
-    findCount.textContent = (selectedMatch + 1) + '/' + matches.length;
-    if (previous !== selectedMatch) styleMatch(previous, false);
-    styleMatch(selectedMatch, true);
+    findCount.textContent = (selectedMatch + 1) + '/' + results.count;
+    highlights.select(selectedMatch, found);
   }
 
-  findText.addEventListener('input', () => refreshFind());
+  findText.addEventListener('input', () => {
+    clearTimeout(findTimer);
+    results = null;
+    selectedMatch = -1;
+    findDirty = true;
+    highlights.clear();
+    term.clearSelection();
+    findCount.textContent = findText.value ? '…' : '0/0';
+    if (findText.value) findTimer = setTimeout(refreshFind, 220);
+  });
   findText.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
       e.preventDefault();
