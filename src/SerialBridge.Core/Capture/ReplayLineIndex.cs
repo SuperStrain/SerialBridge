@@ -150,6 +150,8 @@ public sealed class ReplayLineIndex
         return _cache.Points[low];
     }
 
+    internal Point BeforeSegment(int segment) => Floor(p => p.Segment < segment);
+
     public IEnumerable<ReplayQuery.Line> Read(MappingRuntime mapping, long first, int count, CancellationToken ct)
     {
         if (first < 0 || first >= Count || count <= 0) yield break;

@@ -142,6 +142,8 @@ public static class ReplayQuery
         if (end < start) yield break;
         // 已捕获的分段清单无需再次恢复存储、发布活动段或查询索引。
         var store = Open(mapping, out var owned, readOnly: strict || snapshot is not null);
+        if (store is null && snapshot?.Segments.Count > 0)
+            throw new IOException("Replay snapshot invalidated");
         if (store is null) yield break;
         var config = mapping.Config.DataLog.Clone();
         var encoding = config.TextEncoding == DataLogTextEncoding.Gbk ? Encoding.GetEncoding("GBK") : Encoding.UTF8;
@@ -315,25 +317,49 @@ public static class ReplayQuery
         }
     }
 
-    /// <summary>存在分段数据覆盖的本地日期（升序去重），供导出对话框的日期下拉使用。</summary>
-    public static IReadOnlyList<DateTime> GetDatesWithData(MappingRuntime mapping)
+    /// <summary>按回溯窗口的行首时间筛选，包含起止毫秒。不能先按串口接收块截断数据。</summary>
+    public static IEnumerable<Line> ReadForExport(MappingRuntime mapping, Range range, long start, long end,
+        CancellationToken ct, ReplayLineIndex? index = null)
     {
-        var range = GetRange(mapping);
-        if (range.Earliest is null || range.Latest is null) return [];
-        var store = Open(mapping, out var owned);
-        if (store is null) return [];
-        try
+        ct.ThrowIfCancellationRequested();
+        if (range.Snapshot?.Segments is not { Count: > 0 } segments ||
+            range.CaptureGeneration != StorageIdentity(mapping))
+            throw new IOException("日志存储已变更，请重新导出");
+
+        // 分段按起始时间排列。起点从候选分段之前的完整换行处解码；
+        // 即使接收时间在段内回退，也不能在遇到第一条超时记录时就停。
+        int first = 0;
+        while (first < segments.Count && segments[first].LastUtcMs < start) first++;
+        if (first == segments.Count || segments[first].FirstUtcMs > end) yield break;
+        long stopAfter = end;
+        for (int i = first; i < segments.Count && segments[i].FirstUtcMs <= end; i++)
+            stopAfter = Math.Max(stopAfter, segments[i].LastUtcMs);
+
+        var source = first > 0 && index?.Matches(range, mapping.Config.DataLog) == true
+            ? ReadIndexed(mapping, range, index.BeforeSegment(first), ct)
+            : Read(mapping, long.MinValue, long.MaxValue, ct, snapshot: range.Snapshot);
+        foreach (var line in source)
         {
-            var days = new SortedSet<DateTime>();
-            foreach (var segment in store.GetSegments(range.Earliest.Value, range.Latest.Value))
-            {
-                var start = DateTimeOffset.FromUnixTimeMilliseconds(segment.FirstUtcMs).LocalDateTime.Date;
-                var end = DateTimeOffset.FromUnixTimeMilliseconds(segment.LastUtcMs).LocalDateTime.Date;
-                for (var day = start; day <= end; day = day.AddDays(1)) days.Add(day);
-            }
-            return [.. days];
+            if (line.UtcMs > stopAfter) yield break;
+            if (line.UtcMs >= start && line.UtcMs <= end) yield return line;
         }
-        finally { if (owned) store.Dispose(); }
+    }
+
+    public static IReadOnlyList<DateTime> GetDatesWithData(MappingRuntime mapping) =>
+        GetDatesWithData(GetRange(mapping));
+
+    /// <summary>导出对话框的日期、起止时间和实际读取使用同一份分段清单。</summary>
+    public static IReadOnlyList<DateTime> GetDatesWithData(Range range)
+    {
+        if (range.Snapshot is null) return [];
+        var days = new SortedSet<DateTime>();
+        foreach (var segment in range.Snapshot.Segments)
+        {
+            var start = DateTimeOffset.FromUnixTimeMilliseconds(segment.FirstUtcMs).LocalDateTime.Date;
+            var end = DateTimeOffset.FromUnixTimeMilliseconds(segment.LastUtcMs).LocalDateTime.Date;
+            for (var day = start; day <= end; day = day.AddDays(1)) days.Add(day);
+        }
+        return [.. days];
     }
 
     /// <summary>GUI 日志回溯分页结果。

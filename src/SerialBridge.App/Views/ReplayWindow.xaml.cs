@@ -660,58 +660,58 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnExportClick(object sender, RoutedEventArgs e)
     {
-        if (_first <= 0 || _exporting) return;
+        if (_exporting || _clearing) return;
         _exporting = true; // also guard asynchronous preparation against re-entry
-        var exported = 0;
-        Microsoft.Win32.SaveFileDialog? save = null;
-        bool writing = false;
         try
         {
-            var dates = await Task.Run(() => ReplayQuery.GetDatesWithData(_mapping));
+            var (range, dates) = await Task.Run(() =>
+            {
+                var snapshot = ReplayQuery.GetRange(_mapping);
+                return (snapshot, ReplayQuery.GetDatesWithData(snapshot));
+            });
             if (!IsLoaded) return;
-            var dialog = new ReplayExportDialog(_first, _last, _history.Count, dates) { Owner = this };
+            if (range.Earliest is not long first || range.Latest is not long last)
+            {
+                StatusText.Text = "暂无有效日志可导出";
+                return;
+            }
+            // 对话框打开后，仍可能收到之前发起的翻页、定位或缓冲区裁剪回执。
+            var buffer = _history.ToArray();
+            var index = _index;
+            var dialog = new ReplayExportDialog(first, last, buffer.Length, dates,
+                range.HasMissingData || range.DroppedBlocks > 0, range.Evicted) { Owner = this };
             if (dialog.ShowDialog() != true) return;
-            var start = dialog.RangeStart;
+            bool loaded = dialog.ScopeResult == ExportScope.Loaded;
+            var start = loaded ? buffer[0].UtcMs : dialog.RangeStart;
             var end = dialog.RangeEnd;
             var includeStamp = dialog.IncludeStamp;
-            save = new Microsoft.Win32.SaveFileDialog
+            var save = new Microsoft.Win32.SaveFileDialog
             {
                 Filter = "日志文件|*.log|文本文件|*.txt",
                 FileName = SanitizeFileName(_mapping.Config.Name) + "_" +
                     ToLocal(start).ToString("yyyyMMdd_HHmmss") + ".log",
             };
-            if (save.ShowDialog(this) != true) return;
+            if (save.ShowDialog(this) != true || !IsLoaded) return;
+            var path = save.FileName;
 
             ExportButton.Visibility = Visibility.Collapsed;
             ExportCancelButton.Visibility = Visibility.Visible;
             _exportCts = new CancellationTokenSource();
             var ct = _exportCts.Token;
-            var buffer = _history.ToList();
-            writing = true;
-            await Task.Run(() =>
+            var progress = new Progress<long>(count =>
             {
-                using var writer = new StreamWriter(save.FileName, false, new UTF8Encoding(false), 65536);
-                IEnumerable<ReplayQuery.Line> source = dialog.ScopeResult switch
-                {
-                    ExportScope.Loaded => buffer,
-                    _ => ReplayQuery.Read(_mapping, start, end, ct),
-                };
-                foreach (var line in source)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    writer.WriteLine(ReplayQuery.Format(line, includeStamp));
-                    exported++;
-                    if (exported % 5000 == 0)
-                        Dispatcher.BeginInvoke(() => StatusText.Text = $"导出中… 已写入 {exported} 行");
-                }
+                if (_exportCts?.Token == ct) StatusText.Text = $"导出中… 已写入 {count} 行";
+            });
+            var exported = await Task.Run(() =>
+            {
+                var source = loaded ? buffer : ReplayQuery.ReadForExport(_mapping, range, start, end, ct, index);
+                return ReplayExport.Save(path, source, includeStamp, ct, progress);
             }, ct);
-            StatusText.Text = $"导出完成：{exported} 行 → {save.FileName}";
+            StatusText.Text = exported == 0 ? "所选范围没有日志，未写入文件" : $"导出完成：{exported} 行 → {path}";
         }
         catch (OperationCanceledException)
         {
-            StatusText.Text = $"导出已取消（已写入 {exported} 行）";
-            if (writing && save is not null)
-                try { File.Delete(save.FileName); } catch { /* 半成品清理失败可忽略 */ }
+            StatusText.Text = "导出已取消，目标文件未更改";
         }
         catch (Exception ex)
         {
