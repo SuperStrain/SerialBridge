@@ -37,7 +37,7 @@ public sealed class ReplaySegmentStore : IDisposable
         _index = new ReplaySegmentIndex(directory, readOnly);
         _segmentBytes = segmentBytes;
         if (recover && !readOnly) Recover();
-        HasEvicted = _index.HasEvicted;
+        if (!readOnly) HasEvicted = _index.HasEvicted;
     }
 
     private string FilePath(Guid id, string extension) =>
@@ -294,8 +294,7 @@ public sealed class ReplaySegmentStore : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!publishedOnly) Publish();
-            return new Snapshot(_index.Find(long.MinValue, long.MaxValue), _index.Revision,
-                HasEvicted, _index.HasMissingData, _index.DroppedBlocks, _index.DroppedBytes, _index.GetLoss());
+            return _index.ReadSnapshot();
         }
     }
 
@@ -497,7 +496,8 @@ public sealed class ReplaySegmentStore : IDisposable
     }
 
     /// <summary>是否发生过容量淘汰（供状态栏/API 提示最早的日志已被移除）。</summary>
-    public bool HasEvicted { get; private set; }
+    private bool? _hasEvicted;
+    public bool HasEvicted { get => _hasEvicted ?? _index.HasEvicted; private set => _hasEvicted = value; }
 
     public bool HasMissingData => _index.HasMissingData;
 
