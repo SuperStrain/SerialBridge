@@ -541,7 +541,23 @@ public static class ReplayQuery
         }
     }
 
-    public static string Format(Line line, bool timestamp) => timestamp
-        ? $"[{DateTimeOffset.FromUnixTimeMilliseconds(line.UtcMs).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}] {line.Text}"
-        : line.Text;
+    private static string WithTimestamp(long utcMs, string text) =>
+        $"[{DateTimeOffset.FromUnixTimeMilliseconds(utcMs).ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}] {text}";
+
+    public static string Format(Line line, bool timestamp) =>
+        timestamp ? WithTimestamp(line.UtcMs, line.Text) : line.Text;
+
+    // 仅回溯终端及其搜索使用。文件导出和 HTTP 返回值不应包含额外的光标指令。
+    public static string FormatForTerminal(Line line, bool timestamp)
+    {
+        if (!timestamp || !line.Text.Contains('\r')) return Format(line, timestamp);
+
+        // 部分设备用 LF CR 换行。按 LF 分行后，下一行开头的 CR 不能覆盖时间戳。
+        var text = line.Text.TrimStart('\r');
+        if (!text.Contains('\r')) return WithTimestamp(line.UtcMs, text);
+
+        // 行内 CR 仍用于进度等覆写，使用 xterm 的 CHA 定位到正文首列（从 1 开始）。
+        var prefix = WithTimestamp(line.UtcMs, "");
+        return prefix + text.Replace("\r", $"\x1b[{prefix.Length + 1}G");
+    }
 }

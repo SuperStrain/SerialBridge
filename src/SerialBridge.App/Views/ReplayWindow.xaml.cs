@@ -567,7 +567,7 @@ public partial class ReplayWindow : Wpf.Ui.Controls.FluentWindow
         var stamp = StampCheck.IsChecked == true;
         var sb = new StringBuilder();
         foreach (var line in lines)
-            sb.Append(ReplayQuery.Format(line, stamp)).Append('\n');
+            sb.Append(ReplayQuery.FormatForTerminal(line, stamp)).Append('\n');
         return sb.ToString();
     }
 

@@ -59,7 +59,7 @@ public sealed partial class ReplaySearch
 
         for (int i = 0; i < lines.Length; i++)
         {
-            var raw = ReplayQuery.Format(lines[i], _stamp);
+            var raw = ReplayQuery.FormatForTerminal(lines[i], _stamp);
             var text = raw.Contains('\x1b') ? Colors().Replace(raw, "") : raw;
             if (text.AsSpan().IndexOfAnyInRange('\0', '\x1f') < 0 &&
                 text.AsSpan().IndexOfAnyInRange('\x7f', '\x9f') < 0)
