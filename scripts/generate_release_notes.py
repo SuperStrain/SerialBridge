@@ -10,19 +10,18 @@ import subprocess
 import json
 import urllib.request
 
-CATEGORIES = ("新增功能", "问题修复", "功能优化", "其他更新")
+CATEGORIES = ("新增功能", "功能优化", "问题修复")
+# Backward compatibility for existing notes; this category is not rendered.
+LEGACY_CATEGORY = "其他更新"
 CATEGORY_BY_TYPE = {
     "feat": "新增功能", "feature": "新增功能",
     "fix": "问题修复", "bugfix": "问题修复",
-    "perf": "功能优化", "refactor": "功能优化", "improve": "功能优化",
-    "docs": "其他更新", "build": "其他更新", "ci": "其他更新",
-    "test": "其他更新", "chore": "其他更新",
+    "perf": "功能优化", "improve": "功能优化",
 }
 GENERIC = {
     "新增功能": "新增功能改进",
     "问题修复": "修复已知问题",
     "功能优化": "优化现有功能",
-    "其他更新": "更新项目维护内容",
 }
 SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 PR_SUFFIX = re.compile(r"\(#(\d+)\)|Merge pull request #(\d+)", re.I)
@@ -105,14 +104,14 @@ def parse_note(path: Path) -> dict[str, str]:
         if key in result:
             raise ValueError(f"中文发布说明字段重复：{path}: {key}")
         result[key] = value
-    if result.get("分类") and result["分类"] not in CATEGORIES:
+    if result.get("分类") and result["分类"] not in (*CATEGORIES, LEGACY_CATEGORY):
         raise ValueError(f"不支持的变更分类：{path}: {result['分类']}")
     return result
 
 
 def classify(subject: str) -> str:
     match = TYPE_PREFIX.match(subject)
-    return CATEGORY_BY_TYPE.get(match.group(1).lower(), "其他更新") if match else "其他更新"
+    return CATEGORY_BY_TYPE.get(match.group(1).lower(), LEGACY_CATEGORY) if match else LEGACY_CATEGORY
 
 
 def collect_changes(commits: list[tuple[str, str]], notes_dir: Path) -> list[dict[str, str]]:
@@ -130,14 +129,17 @@ def collect_changes(commits: list[tuple[str, str]], notes_dir: Path) -> list[dic
         seen.add(identity)
         note = parse_note(notes_dir / f"{number or sha}.md")
         category = note.get("分类", classify(subject))
+        warning = note.get("注意", "")
+        if category not in CATEGORIES:
+            # Keep explicit safety/upgrade reminders even for maintenance changes.
+            if warning:
+                results.append({"category": LEGACY_CATEGORY, "description": "",
+                                "link": f"#{number}" if number else sha[:7], "warning": warning})
+            continue
         # Prefer Chinese descriptions supplied by maintainers. English commit/PR
         # titles are deliberately not copied into Chinese-only release bodies.
         title = TYPE_PREFIX.sub("", PR_SUFFIX.sub("", subject)).strip(" -")
         description = note.get("说明") or (title if CHINESE.search(title) else GENERIC[category])
-        # Non-user-facing maintenance commits are not release highlights unless
-        # the maintainer explicitly supplied a Chinese note.
-        if category == "其他更新" and not note and not subject.startswith("Merge pull request #"):
-            continue
         link = f"#{number}" if number else sha[:7]
         results.append({"category": category, "description": description,
                         "link": link, "warning": note.get("注意", "")})
@@ -146,46 +148,31 @@ def collect_changes(commits: list[tuple[str, str]], notes_dir: Path) -> list[dic
 
 def render(tag: str, prior: str | None, changes: list[dict[str, str]],
            highlights: dict[str, str], repo: str) -> str:
-    match = SEMVER.fullmatch(tag)
-    if not match:
+    if not SEMVER.fullmatch(tag):
         raise ValueError("发布版本号格式不正确")
-    version = ".".join(match.groups())
-    totals = {c: sum(item["category"] == c for item in changes) for c in CATEGORIES}
-    summary = highlights.get("概述")
-    if not summary:
-        fragments = [f"{totals[c]} 项{c}" for c in CATEGORIES if totals[c]]
-        summary = "本版本包含" + "、".join(fragments) + "。" if fragments else "本版本为维护发布，暂无需要单独说明的用户可见变更。"
 
-    # GitHub Release already displays the version title above the body.
-    lines = [summary, ""]
+    # GitHub already displays the release title, comparison and assets.
+    lines = []
+    summary = highlights.get("概述")
+    if summary:
+        lines += [summary, ""]
     for category in CATEGORIES:
-        members = [item for item in changes if item["category"] == category]
-        if not members:
+        descriptions = list(dict.fromkeys(
+            item["description"] for item in changes
+            if item["category"] == category and item["description"]))
+        if not descriptions:
             continue
         lines += [f"## {category}", ""]
-        for item in members:
-            link = item["link"]
-            url = (f"https://github.com/{repo}/pull/{link[1:]}"
-                   if link.startswith("#") else f"https://github.com/{repo}/commit/{link}")
-            lines.append(f"- **{item['description']}**（[变更记录]({url})）")
+        lines += [f"- {description}" for description in descriptions]
         lines.append("")
     warnings = list(dict.fromkeys([highlights.get("注意", "")] +
                                   [item["warning"] for item in changes]))
     warnings = [w for w in warnings if w]
     if warnings:
-        lines += ["## 注意事项", ""] + [f"- {w}" for w in warnings] + [""]
+        lines += ["## 重要说明", ""] + [f"- {w}" for w in warnings] + [""]
 
-    lines += [
-        "## 下载", "",
-        f"- **安装版：** `SerialBridge-Setup-{version}-x64.exe`（适合常规安装及升级）",
-        f"- **绿色版：** `SerialBridge-Portable-{version}-win-x64.zip`（解压即用）",
-        "", "## 完整变更记录", "",
-    ]
-    if prior:
-        lines.append(f"[查看 {prior} 至 v{version} 的全部代码变更](https://github.com/{repo}/compare/{prior}...v{version})")
-    else:
-        lines.append(f"[查看项目代码](https://github.com/{repo})")
-    return "\n".join(lines) + "\n"
+    # A manual maintenance release must still have a non-empty body.
+    return "\n".join(lines).rstrip() + "\n" if lines else "本版本为维护发布，暂无需要单独说明的用户可见变更。\n"
 
 
 def print_release_status(output: Path, count: int) -> None:
