@@ -1,0 +1,59 @@
+<ui:FluentWindow
+    x:Class="SerialBridge.App.Views.AboutWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    Title="关于软件"
+    Width="400" SizeToContent="Height"
+    WindowStartupLocation="CenterOwner"
+    ResizeMode="NoResize" ShowInTaskbar="False"
+    ExtendsContentIntoTitleBar="True"
+    WindowBackdropType="Mica"
+    Icon="pack://application:,,,/Assets/app.ico"
+    Background="{DynamicResource ApplicationBackgroundBrush}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <ui:TitleBar Grid.Row="0" Title="关于软件" Padding="8,0" />
+
+        <StackPanel Grid.Row="1" Margin="20,12,20,12">
+            <Image Width="56" Height="56" HorizontalAlignment="Center"
+                   Source="pack://application:,,,/Assets/app-logo.png" />
+            <TextBlock Text="SerialBridge" FontSize="22" FontWeight="SemiBold"
+                       HorizontalAlignment="Center" Margin="0,8,0,0"
+                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+            <TextBlock x:Name="VersionText" FontSize="13" HorizontalAlignment="Center"
+                       Margin="0,4,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+            <TextBlock Text="Windows 串口 ↔ TCP/IP 双向透明转发工具" FontSize="12"
+                       HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
+                       Margin="0,6,0,14" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+            <Border Style="{StaticResource SettingsRowStyle}">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Text="MIT License" FontSize="12"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Text="开源协议" FontSize="13"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                </DockPanel>
+            </Border>
+            <Border Style="{StaticResource SettingsRowStyle}">
+                <DockPanel>
+                    <ui:Button DockPanel.Dock="Right" Content="访问" Click="OnOpenRepository"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="GitHub 开源仓库" FontSize="13" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                </DockPanel>
+            </Border>
+            <Border Style="{StaticResource SettingsRowStyle}">
+                <DockPanel>
+                    <ui:Button DockPanel.Dock="Right" Content="反馈" Click="OnOpenIssues"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="问题反馈" FontSize="13" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                </DockPanel>
+            </Border>
+        </StackPanel>
+    </Grid>
+</ui:FluentWindow>

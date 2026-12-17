@@ -220,8 +220,7 @@ public partial class MainWindow : FluentWindow
         => ShowPage("远程 TCP 连接", "连接同一局域网内的 SerialBridge 或其他原始 TCP 串口服务；终端关闭后连接仍会保持。",
             PageRemote, NavRemote);
 
-    // Linux access remains a usage guide, not a connection workflow.
-    // Keep it under Help so it cannot be mistaken for a live Linux session.
+    // 帮助入口只提供文档与软件信息，不启动连接流程。
     private void OnOpenHelp(object sender, RoutedEventArgs e)
     {
         var menu = new System.Windows.Controls.ContextMenu
@@ -229,10 +228,12 @@ public partial class MainWindow : FluentWindow
             PlacementTarget = sender as UIElement,
             Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
         };
-        var linux = new System.Windows.Controls.MenuItem { Header = "Linux 连接说明（文字教程）" };
-        linux.Click += (_, _) => LinuxAccessWindow.Open(this);
-        // “关于”统一由设置页承载，帮助菜单只保留使用类入口。
-        menu.Items.Add(linux);
+        var guide = new System.Windows.Controls.MenuItem { Header = "使用指南" };
+        guide.Click += (_, _) => LinuxAccessWindow.Open(this);
+        menu.Items.Add(guide);
+        var about = new System.Windows.Controls.MenuItem { Header = "关于软件" };
+        about.Click += (_, _) => new AboutWindow(this).ShowDialog();
+        menu.Items.Add(about);
         menu.IsOpen = true;
     }
 
@@ -267,18 +268,6 @@ public partial class MainWindow : FluentWindow
             vm.OpenCaptureFolderCommand.Execute(null);
     }
 
-    private void OnOpenGitHub(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
-    {
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show("无法打开浏览器：" + ex.Message, "SerialBridge",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-    }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
