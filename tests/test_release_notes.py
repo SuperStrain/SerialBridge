@@ -20,7 +20,7 @@ class ChineseReleaseNotesTests(unittest.TestCase):
         ]))
         self.assertIsNone(notes.previous_tag("v1.0.0", ["v1.0.0"]))
 
-    def test_chinese_curated_pr_note_and_download(self):
+    def test_chinese_curated_pr_note_without_redundant_sections(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             (folder / "32.md").write_text(
@@ -34,11 +34,12 @@ class ChineseReleaseNotesTests(unittest.TestCase):
             body = notes.render("v1.3.18", "v1.3.17", changes, {}, "SuperStrain/SerialBridge")
             self.assertIn("## 新增功能", body)
             self.assertIn("客户端连接历史采用 SQLite 持久化存储", body)
-            self.assertIn("## 注意事项", body)
-            self.assertIn("## 下载", body)
-            self.assertIn("SerialBridge-Setup-1.3.18-x64.exe", body)
-            self.assertIn("SerialBridge-Portable-1.3.18-win-x64.zip", body)
-            self.assertIn("compare/v1.3.17...v1.3.18", body)
+            self.assertIn("## 重要说明", body)
+            self.assertIn("删除映射时会同时清理历史记录", body)
+            for redundant in ("## 下载", "## 完整变更记录", "变更记录", "SerialBridge-Setup",
+                              "SerialBridge-Portable", "compare/", "本版本包含", "## 其他更新",
+                              "## 问题修复", "## 功能优化"):
+                self.assertNotIn(redundant, body)
             self.assertNotIn("What's Changed", body)
             self.assertNotIn("persist per-mapping", body)
 
@@ -62,7 +63,44 @@ class ChineseReleaseNotesTests(unittest.TestCase):
     def test_no_new_changes_is_valid_manual_release(self):
         body = notes.render("v1.3.18", "v1.3.17", [], {}, "SuperStrain/SerialBridge")
         self.assertIn("本版本为维护发布", body)
-        self.assertIn("## 下载", body)
+        self.assertNotIn("## 下载", body)
+        self.assertNotIn("## 完整变更记录", body)
+
+    def test_internal_maintenance_is_hidden_but_explicit_notes_are_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "71.md").write_text(
+                "分类：其他更新\n说明：维护内部代码\n注意：升级前请备份原有日志\n",
+                encoding="utf-8")
+            (folder / "72.md").write_text(
+                "分类：功能优化\n说明：降低历史日志查询延迟\n", encoding="utf-8")
+            changes = notes.collect_changes([
+                ("a1", "Merge pull request #70 from maintenance"),
+                ("a2", "refactor: 重构内部组件 (#69)"),
+                ("a3", "chore: update dependency (#71)"),
+                ("a4", "refactor: improve query (#72)"),
+                ("a5", "ci: update workflow"),
+                ("a6", "test: update tests"),
+                ("a7", "docs: update README (#73)"),
+                ("a8", "build: update packaging"),
+            ], folder)
+            body = notes.render("v2.0.1", "v2.0.0", changes, {}, "SuperStrain/SerialBridge")
+            self.assertEqual("## 功能优化\n\n- 降低历史日志查询延迟\n\n"
+                             "## 重要说明\n\n- 升级前请备份原有日志\n", body)
+
+    def test_curated_summary_and_warning_deduplication(self):
+        changes = [
+            {"category": "问题修复", "description": "修复回顶中断", "warning": "请备份日志"},
+            {"category": "问题修复", "description": "修复回顶中断", "warning": "请备份日志"},
+            {"category": "新增功能", "description": "新增历史搜索", "warning": ""},
+        ]
+        body = notes.render("v2.0.1", "v2.0.0", changes,
+                            {"概述": "改善历史日志体验", "注意": "请备份日志"},
+                            "SuperStrain/SerialBridge")
+        self.assertTrue(body.startswith("改善历史日志体验\n"))
+        self.assertLess(body.index("## 新增功能"), body.index("## 问题修复"))
+        self.assertEqual(1, body.count("修复回顶中断"))
+        self.assertEqual(1, body.count("请备份日志"))
 
     def test_first_parent_includes_one_merge_pr_not_internal_commits(self):
         # A real merge has many internal commits, but only its single
