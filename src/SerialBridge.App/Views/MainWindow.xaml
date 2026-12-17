@@ -500,13 +500,6 @@
                             <TextBlock HorizontalAlignment="Left" FontSize="11"
                                        Foreground="{DynamicResource TextFillColorTertiaryBrush}"
                                        Text="{Binding RefreshedAtText}" />
-                            <TextBlock HorizontalAlignment="Right" FontSize="11"
-                                       Foreground="{DynamicResource TextFillColorTertiaryBrush}">
-                                <Hyperlink NavigateUri="https://github.com/SuperStrain/SerialBridge"
-                                           RequestNavigate="OnOpenGitHub" Foreground="#2563EB">
-                                    GitHub 开源地址
-                                </Hyperlink>
-                            </TextBlock>
                         </Grid>
                     </StackPanel>
                         </Grid>

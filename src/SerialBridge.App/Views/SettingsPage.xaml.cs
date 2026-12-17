@@ -57,18 +57,6 @@ public partial class SettingsPage : UserControl
         }
     }
 
-    private void OnOpenGitHub(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo(AppServices.GitHubUrl) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show("无法打开浏览器：" + ex.Message, "设置",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-    }
 }
 
 /// <summary>设置 ViewModel：直接读写全局 Settings，关闭时由属性 setter 保存。</summary>
@@ -117,6 +105,7 @@ public partial class SettingsViewModel : CommunityToolkit.Mvvm.ComponentModel.Ob
         }
     }
     public string LogDirText => LogService.LogDir;
+    public string AppDataDirText => LogService.AppDataDir;
 
     /// <summary>历史日志服务的实际运行状态（区别于配置面：绑定失败/端口冲突时如实显示未运行）。</summary>
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
