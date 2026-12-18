@@ -5,7 +5,7 @@ description: >
   Linux 开发板、单片机、调试串口双向交互；或通过只读的 HTTP History API 按时间段
   读取、搜索已经录制的串口日志。当需要向串口设备发送命令、读取设备输出、调试嵌入式
   系统、排查串口故障，或查看、检索设备过去输出过的日志时使用——查日志不需要设备
-  此刻有输出，也不占用实时连接。纯 UART 原理咨询、与 SerialBridge 主机无关的问题
+  此刻有输出，也不占用实时连接。支持 Windows 原生和 Linux 环境的 AI Agent；纯 UART 原理咨询、与 SerialBridge 主机无关的问题
   不需要使用本技能。
 ---
 
@@ -13,8 +13,9 @@ description: >
 
 Windows 主机上的 SerialBridge 把物理串口映射为 TCP 监听端口（如 `192.168.x.x:9001`），
 对该端口的 TCP 连接就是对串口设备的双向字节级透传；同时把串口输出录制成日志，并提供
-只读的 HTTP History API 供事后查询。本技能用于**局域网内 Linux 主机**以 agent 身份
-可靠地与设备交互、查阅设备的日志。
+只读的 HTTP History API 供事后查询。本技能支持运行于 **Windows 或 Linux 主机上的 AI Agent**，
+可在 SerialBridge 所在 Windows 主机本地使用，也可通过可信局域网远程使用。
+Agent 的运行系统与被调试设备的系统无关；Linux/POSIX Shell、U-Boot、MCU 等目标的交互模式保持一致。
 
 | 要做的事 | 用什么 |
 |---|---|
@@ -41,7 +42,7 @@ Windows 主机上的 SerialBridge 把物理串口映射为 TCP 监听端口（�
 
 ## 首选方式：scripts/serial_session.py
 
-配套脚本位于本技能目录 `scripts/serial_session.py`，仅依赖 Python 3 标准库。
+配套脚本位于本技能目录 `scripts/serial_session.py`，仅依赖 Python 3.8+ 标准库（推荐使用仍受支持的 Python 3 版本）。Windows 原生 Python 即可运行，不需要 WSL、Git Bash 或额外 Python 包；Agent 一端无需访问物理 COM 口。
 它处理 TCP 断开检测与有限重试、显式登录、提示符兼容模式，以及 Linux Shell 的随机标记命令完成协议。Prompt 和 Shell 两种命令模式都遵守 `max_capture_bytes` 输出上限，超限时返回首尾预览并设置 `output_truncated=True`；完整命令输出文件采集仍仅支持 Shell 模式。
 
 无数据不等于端口被占用。登录设备应显式配置 `--login`，连接成功也不代表已确认 Shell 就绪。
@@ -74,6 +75,11 @@ finally:
 
 ### CLI 方式（一次性任务、shell 管道）
 
+以下示例从技能目录的 `scripts/` 子目录执行。Windows 使用 PowerShell，Linux 使用 Bash；
+`exec` 参数中的命令由目标设备执行，不是 Agent 本机命令。若与 SerialBridge 同机且映射监听所有 IPv4 网卡或回环地址，可使用 `127.0.0.1`；若映射仅绑定指定网卡，使用实际监听 IP。
+
+**Linux：**
+
 ```bash
 # 已确认的 Linux Shell：不依赖提示符，自动返回真实 Shell 退出码
 python3 serial_session.py --host 192.168.1.100 --port 9001 --completion shell exec "uname -a"
@@ -93,6 +99,23 @@ python3 serial_session.py --host 192.168.1.100 --port 9001 \
     --capture /tmp/uart-raw.bin --max-output-bytes 65536 \
     raw --hex "4154 0d" --wait 30
 ```
+
+**Windows（PowerShell）：**
+
+```powershell
+# 已确认的 Linux/POSIX Shell（仅目标设备需要 Shell）
+python -X utf8 .\serial_session.py --host 192.168.1.100 --port 9001 --completion shell exec 'uname -a'
+
+# 完整日志写入 Windows 临时目录（路径由本机 PowerShell 解析）
+python -X utf8 .\serial_session.py --host 192.168.1.100 --port 9001 --completion shell --capture (Join-Path $env:TEMP 'uart-command.log') --max-output-bytes 65536 exec 'cat /var/log/messages'
+
+# 非 Shell 终端继续使用提示符模式；原始字节方式不要求 Shell
+python -X utf8 .\serial_session.py --host 192.168.1.100 --port 9001 raw --hex '4154 0d' --wait 2
+```
+
+若本机提供 Python Launcher 而非 `python` 命令，可将上述 `python -X utf8` 替换为 `py -3 -X utf8`。
+PowerShell 中不要使用 Bash 的反斜杠续行方式；目标命令优先使用单引号包裹，避免本机展开目标 Shell 的变量。
+两个 CLI 均固定以 UTF-8 输出文本及元数据，采集文件仍按既有格式写入。Agent 应按 UTF-8 解码 stdout/stderr（Windows PowerShell 5.1 的管道或捕获环境尤其需要留意编码）。
 
 CLI 退出码：0 表示交互协议完成（Shell 命令自身的退出码单独打印到 stderr）；2 连接、发送或输入错误；3 发现连接被立即拒绝（疑似端口被占用）；4 等待命令完成标记/提示符超时。库调用请使用 `exec_command_result()` 检查 `result.exit_code`；`None` 表示提示符模式无法获知 Shell 退出码。
 
@@ -140,11 +163,21 @@ Shell 模式会为每条命令生成独立随机标记，在命令前后输出�
 默认令牌是公开值，仅适用于可信局域网，不应直接暴露至公网。不要将自定义令牌写入 URL、报告或日志。
 
 例如串口 TCP 服务地址为 `192.168.1.100:9001`，历史日志服务默认地址为
-`http://192.168.1.100:8765`，无需额外配置令牌：
+`http://192.168.1.100:8765`，无需额外配置令牌（使用出厂默认令牌时）：
 
 ```bash
 python3 serial_history.py --host 192.168.1.100 --mapping-port 9001 tail --limit 50
 ```
+
+同机 Windows Agent（历史服务回环可达）可直接使用：
+
+```powershell
+python -X utf8 .\serial_history.py --host 127.0.0.1 list
+python -X utf8 .\serial_history.py --host 127.0.0.1 --mapping-port 9001 tail --limit 50
+```
+
+远程 Windows Agent 将 `--host` 替换为实际 SerialBridge 主机 IP；历史服务关闭局域网访问时，仅同机回环访问可用。
+
 - 明文 HTTP 不加密流量；不可信网络必须使用加密隧道。SSH 转发的本地 HTTP 端点不加
   --https；仅 TLS 代理端点才加 --https。服务端复用全局 IP 黑名单。
 - 历史查询不占用实时串口客户端名额，但有独立的并发、时间、输出容量限制。
@@ -160,6 +193,8 @@ search --count-only 缩小问题范围。根据命中时间或 record_id 使用 
 search count_only（量化）→ context（record_id 精确定位）→ 短窗 read/tail 取正文，
 以此降低请求次数、响应体积与 Token 消耗。查询结果要检查 status/truncated/next_cursor，
 partial 与截断必须按元数据续读，不得当作完整结论。
+
+以下以 Linux 命令为例；Windows 将 `python3 serial_history.py` 替换为 `python -X utf8 .\serial_history.py`，其余参数不变。远程访问时两种平台均显式指定 `--host`。
 
 ```bash
 python3 serial_history.py capabilities
@@ -221,7 +256,7 @@ Cursor 失效——只要存储路径与快照数据未变，续读结果与首�
 ## 常用配方
 
 - **打断卡死的程序**：`s.send_raw(b"\x03")`（Ctrl+C），随后再发命令。
-- **监听设备主动上报**（不经询问的日志/事件）：`s.read_available(seconds, max_bytes=65536, capture_path="/tmp/uart.log")`。返回值是有界首尾预览；完整内容写入文件时通过 `last_read_bytes`、`last_read_truncated` 检查采集量及是否截断。
+- **监听设备主动上报**（不经询问的日志/事件）：`s.read_available(seconds, max_bytes=65536, capture_path=pathlib.Path(tempfile.gettempdir()) / "uart.log")`（先导入 `pathlib` 和 `tempfile`）。返回值是有界首尾预览；完整内容写入文件时通过 `last_read_bytes`、`last_read_truncated` 检查采集量及是否截断。
 - **发送二进制帧**：`s.send_raw(bytes.fromhex("41540d"))`，然后用
   `read_available()` 或带正则的读取收响应。
 - **多条命令**：同一会话内依次 `exec_command`；每条之间无需人为延时，提示符等待
@@ -230,7 +265,7 @@ Cursor 失效——只要存储路径与快照数据未变，续读结果与首�
 
 ## 人工交互场景（给人类用户，不是给 agent）
 
-需要人盯着看时，把以下命令告诉用户（不要自己起交互终端）：
+Windows 用户优先使用 SerialBridge 自带的终端窗口；Linux 用户可采用以下 PTY 方式（不要让 Agent 自己起交互终端）：
 
 ```bash
 socat PTY,link=/tmp/ttydev,waitslave TCP:192.168.1.100:9001 &   # PTY 方式
@@ -246,11 +281,11 @@ picocom /tmp/ttydev                             # 与真实串口体验一致
 | 现象 | 原因与处理 |
 |---|---|
 | connect 返回 False / 退出码 3 | 端口被占用：协调对端断开，或在 SerialBridge 映射配置改为多客户端模式 |
-| connect 抛"无法连接" | 映射未启动、主机 IP 错误、端口错误或防火墙拦截；用 `nc -zv <ip> <port>` 验证端口可达性 |
+| connect 抛"无法连接" | 映射未启动、主机 IP 错误、端口错误或防火墙拦截；Windows PowerShell 使用 `Test-NetConnection -ComputerName 192.168.1.100 -Port 9001`（替换实际地址与端口）；Linux 使用 `nc -zv <ip> <port>`。仅验证 TCP 可达性，不代表设备已就绪；探测也可能短暂占用单客户端映射 |
 | Shell 模式等待完成标记超时 | 命令可能已经执行但结束标记未收到；查看异常的 `raw_tail` / capture 文件，禁止直接重发；重新连接并人工确认设备状态 |
 | 非 Shell 模式等待提示符超时 | 检查提示符正则；提示符后紧跟异步日志时默认规则会尝试识别常见日志级别。超时后不要重发命令，重新连接并人工同步 |
 | 收到的响应不完整 | 提示符模式可能提前命中日志中的伪提示符；已确认 Linux Shell 时切换到 `completion="shell"`，非 Shell 设备使用更精确的提示符正则 |
-| 用户报告按键失灵（Tab/Ctrl/Ctrl+C 无响应） | 先用脚本排除链路问题：`send_raw(b"\t")` 后 `read_available(1.5)`，若设备回发响应则链路正常，问题出在用户所用的终端工具（nc 行缓冲、screen //telnet 协议不匹配），建议改用 socat PTY + picocom；若设备无响应，再查映射状态与设备本身 |
+| 用户报告按键失灵（Tab/Ctrl/Ctrl+C 无响应） | 先用脚本排除链路问题：`send_raw(b"\t")` 后 `read_available(1.5)`，若设备回发响应则链路正常，问题出在用户所用的终端工具（nc 行缓冲、screen //telnet 协议不匹配），Windows 用户建议使用 SerialBridge 内置终端，Linux 用户建议使用 socat PTY + picocom；若设备无响应，再查映射状态与设备本身 |
 | Windows 侧看不到流量 | 确认 SerialBridge 主界面该映射为"运行中"且串口已连接 |
 | 历史日志接口连接被拒绝或超时 | SerialBridge 没有运行、版本不带日志回溯功能（v1.3.26 及更早）、端口不是 8765（用 `--api-port`），或防火墙没有放行。到软件“设置”页核对端口和“局域网访问”，在主界面确认已添加防火墙规则 |
 | 历史日志返回 `401 unauthorized` | 默认令牌不匹配，通常是软件里重新生成过令牌或保存了自定义令牌。向用户要当前令牌，用 `--token` 或环境变量 `SERIALBRIDGE_HISTORY_TOKEN` 传入 |
@@ -260,14 +295,25 @@ picocom /tmp/ttydev                             # 与真实串口体验一致
 | 查询返回 `query_timeout` | 查询超过 30 秒，缩小时间范围或简化关键词 |
 | 加 `--https` 后报 SSL 错误 | 对端是明文 HTTP，不要加 `--https`；SSH 端口转发后同样是明文 |
 
-## 部署到 Linux 主机
+## 部署到 Agent 主机
 
-把本技能整个目录拷贝到目标 agent 的技能目录即可（以 ZCode 为例）：
+在运行 Agent 的 Windows 或 Linux 主机上获取仓库，确认 Python 3.8+ 可运行。将本技能整个目录拷贝到 Agent 平台实际使用的技能目录（下例从仓库根目录执行，以支持 `.agents/skills` 的平台为例；其他 Agent 按其实际目录、加载方式与权限配置）。
 
-```bash
-cp -r serial-tcp-uart ~/.agents/skills/    # 用户级
-# 或 <项目>/.agents/skills/                # 项目级
+**Windows（PowerShell）：**
+
+```powershell
+python --version  # 或 py -3 --version
+New-Item -ItemType Directory -Force -Path "$HOME\.agents\skills" | Out-Null
+Copy-Item -Path .\skills\serial-tcp-uart -Destination "$HOME\.agents\skills" -Recurse -Force
 ```
 
-SKILL.md、`scripts/` 与 `references/` 需在同一目录：脚本和文档之间用相对技能目录引用，
-所以整个目录一起拷贝。
+**Linux（Bash）：**
+
+```bash
+python3 --version
+mkdir -p ~/.agents/skills
+cp -r skills/serial-tcp-uart ~/.agents/skills/
+```
+
+也可部署至 Agent 支持的项目级技能目录（例如 `<项目>/.agents/skills/`）。
+SKILL.md、`scripts/` 与 `references/` 必须保留原有相对目录结构。安装 SerialBridge 应用本身并不会自动为 Agent 安装本技能；Agent 还需要获得执行 Python 和访问对应 TCP/HTTP 服务的权限。

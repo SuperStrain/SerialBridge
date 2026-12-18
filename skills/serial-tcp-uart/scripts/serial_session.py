@@ -4,7 +4,7 @@
 serial_session.py — 通过 TCP 端口与 SerialBridge 串口设备交互的会话工具。
 
 用途：
-  Linux agent 通过本脚本（或 import 本模块）与远程串口设备程序化交互，
+  Windows / Linux agent 通过本脚本（或 import 本模块）与远程串口设备程序化交互，
   自动处理：连接占用检测、登录流程、提示符等待、命令回显剥离、超时保护。
 
 依赖：仅 Python 3.8+ 标准库。
@@ -855,4 +855,9 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    # CLI 输出统一为 UTF-8，尤其是 Windows 的重定向管道可能默认使用 ANSI 代码页。
+    # 仅在脚本入口设置，不改变 import 本模块的调用方输出流。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))

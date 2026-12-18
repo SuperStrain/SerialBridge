@@ -34,7 +34,7 @@
 
 ### 2. On the agent machine: connect the serial tool
 
-On the agent's Linux machine, get this repository and make the included [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) and [Python script](skills/serial-tcp-uart/scripts/serial_session.py) available to the agent. Connect to `192.168.1.100:9001` (example address; replace it with the Windows host's real IP). The script uses only the Python 3 standard library.
+On the agent's Windows or Linux machine, get this repository and make the included [serial-tcp-uart Agent Skill](skills/serial-tcp-uart/SKILL.md) and [Python script](skills/serial-tcp-uart/scripts/serial_session.py) available to the agent. Connect to `192.168.1.100:9001` (example address; replace it with the Windows host's real IP). The script uses only the Python 3.8+ standard library; native Windows Python requires no WSL. On the SerialBridge host itself, use `127.0.0.1` if the mapping allows loopback access.
 
 For example, clone the repository first (skip if you already have the source):
 
@@ -59,6 +59,14 @@ To test the underlying connection first, run the included script from the reposi
 python3 skills/serial-tcp-uart/scripts/serial_session.py \
   --host 192.168.1.100 --port 9001 exec "uname -a"
 ```
+
+Windows PowerShell (on the SerialBridge host if the mapping allows loopback):
+
+```powershell
+python -X utf8 .\skills\serial-tcp-uart\scripts\serial_session.py --host 127.0.0.1 --port 9001 exec 'uname -a'
+```
+
+Use `py -3 -X utf8` instead if the Python Launcher is installed. The command is executed on the target device, not on the agent host.
 
 Executing commands requires a usable device Shell, any necessary login, and a matching prompt. See the [Skill instructions](skills/serial-tcp-uart/SKILL.md) for login and `--prompt` options. Disconnect when finished to free single-client mappings.
 
