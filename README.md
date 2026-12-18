@@ -36,7 +36,7 @@
 
 ### 2. Agent 端：接入串口工具
 
-在运行 AI Agent 的 Linux 电脑上获取本仓库，并让 Agent 使用随仓库提供的 [serial-tcp-uart Skill](skills/serial-tcp-uart/SKILL.md) 和 [Python 脚本](skills/serial-tcp-uart/scripts/serial_session.py) 连接 `192.168.1.100:9001`（示例地址，替换为 Windows 主机实际 IP）。脚本仅依赖 Python 3 标准库。
+在运行 AI Agent 的 Windows 或 Linux 电脑上获取本仓库，并让 Agent 使用随仓库提供的 [serial-tcp-uart Skill](skills/serial-tcp-uart/SKILL.md) 和 [Python 脚本](skills/serial-tcp-uart/scripts/serial_session.py) 连接 `192.168.1.100:9001`（示例地址，替换为 Windows 主机实际 IP）。脚本仅依赖 Python 3.8+ 标准库，Windows 原生环境无需 WSL。若与 SerialBridge 同机且映射允许回环访问，可以使用 `127.0.0.1`。
 
 例如先获取仓库（已下载源码可跳过）：
 
@@ -45,7 +45,7 @@ git clone https://github.com/SuperStrain/SerialBridge.git
 cd SerialBridge
 ```
 
-具体如何让 Agent 加载 Skill，取决于所用 Agent 平台；可以参考 [Skill 部署说明](skills/serial-tcp-uart/SKILL.md#部署到-linux-主机)。
+具体如何让 Agent 加载 Skill，取决于所用 Agent 平台；可以参考 [Skill 部署说明](skills/serial-tcp-uart/SKILL.md#部署到-agent-主机)。
 
 Agent 需要能访问这些本地文件并获得执行工具的权限；**仅安装 SerialBridge 不会自动让 AI Agent 具备串口操作能力**。
 
@@ -61,6 +61,14 @@ Agent 需要能访问这些本地文件并获得执行工具的权限；**仅安
 python3 skills/serial-tcp-uart/scripts/serial_session.py \
   --host 192.168.1.100 --port 9001 exec "uname -a"
 ```
+
+Windows PowerShell（同机且映射允许回环访问的示例）：
+
+```powershell
+python -X utf8 .\skills\serial-tcp-uart\scripts\serial_session.py --host 127.0.0.1 --port 9001 exec 'uname -a'
+```
+
+在 PowerShell 中可使用 `py -3 -X utf8` 代替 `python -X utf8`（已安装 Python Launcher 时）。目标命令仍由设备执行。
 
 命令能否执行取决于设备是否已登录 Shell、串口权限及提示符匹配情况；必要时按 [Skill 说明](skills/serial-tcp-uart/SKILL.md) 配置登录和 `--prompt`。完成后应断开会话，避免长期占用单客户端串口映射。
 

@@ -336,6 +336,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # 与 stdout.buffer 的 UTF-8 JSONL/文本输出保持一致；不依赖 Windows ANSI 代码页。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         sys.exit(main())
     except (OSError, ValueError, RuntimeError) as exc:
