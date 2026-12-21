@@ -34,6 +34,25 @@ public sealed class MappingRuntime : IAsyncDisposable
     // History recovery/reset must not overlap capture publication or shutdown.
     internal object ReplayLifecycleGate { get; } = new();
     private volatile bool _acceptingWrites;
+    private volatile bool _isRemoving;
+
+    /// <summary>删除期间（及删除成功后）禁止重新启动或打开回溯存储。</summary>
+    public bool IsRemoving => _isRemoving;
+
+    internal bool TryBeginRemoval()
+    {
+        lock (ReplayLifecycleGate)
+        {
+            if (_isRemoving) return false;
+            _isRemoving = true;
+            return true;
+        }
+    }
+
+    internal void CancelRemoval()
+    {
+        lock (ReplayLifecycleGate) _isRemoving = false;
+    }
 
     private long _serialRxBytes;   // 串口收到（→ 发往网络）
     private long _serialTxBytes;   // 串口发出（← 来自网络）
@@ -89,7 +108,7 @@ public sealed class MappingRuntime : IAsyncDisposable
         await _lifecycle.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_state is MappingState.Running or MappingState.Starting) return;
+            if (IsRemoving || _state is MappingState.Running or MappingState.Starting) return;
             lock (ReplayLifecycleGate)
             {
                 if (Capture is { WriterCompleted: false })

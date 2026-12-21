@@ -80,12 +80,17 @@ public sealed class MappingManager : IDisposable
     /// <summary>用编辑后的配置替换映射（映射运行中则先停止）。返回校验错误，null 表示成功。</summary>
     public async Task<string?> ReplaceMappingAsync(MappingRuntime rt, MappingConfig newConfig)
     {
+        if (rt.IsRemoving) return "映射正在删除。";
         var error = ValidateNew(newConfig, rt);
         if (error is not null) return error;
 
         var wasRunning = rt.IsRunning;
         if (wasRunning) await rt.StopAsync();
-        rt.Config.CopyFrom(newConfig);
+        lock (rt.ReplayLifecycleGate)
+        {
+            if (rt.IsRemoving) return "映射正在删除。";
+            rt.Config.CopyFrom(newConfig);
+        }
         LogX.Info($"映射「{rt.Config.Name}」配置已更新");
         MappingsChanged?.Invoke();
         return null;
@@ -93,9 +98,11 @@ public sealed class MappingManager : IDisposable
 
     public async Task<string?> StartMappingAsync(MappingRuntime rt)
     {
+        if (rt.IsRemoving) return "映射正在删除。";
         var error = ValidateNew(rt.Config, rt);
         if (error is not null) return error;
         await rt.StartAsync();
+        if (rt.IsRemoving) return "映射正在删除。";
         return rt.State == MappingState.Faulted ? rt.FaultMessage : null;
     }
 
@@ -115,13 +122,46 @@ public sealed class MappingManager : IDisposable
 
     public async Task RemoveMappingAsync(MappingRuntime rt)
     {
-        await rt.StopAsync();
-        // Keep the runtime retryable when SQLite deletion fails. Dispose only
-        // after the history transaction has completed successfully.
-        if (ClientHistoryStore.Shared is { } history)
-            await history.DeleteMappingAsync(rt.Config.Id);
-        await rt.DisposeAsync();
-        lock (_gate) _mappings.Remove(rt);
+        if (!rt.TryBeginRemoval())
+            throw new InvalidOperationException("映射正在删除或已删除。");
+        try
+        {
+            await rt.StopAsync();
+            // StopAsync may time out while a serial or capture writer still owns resources.
+            if (rt.State != MappingState.Stopped || rt.Capture is { WriterCompleted: false })
+                throw new InvalidOperationException("映射或日志采集尚未完全停止，请稍后重试。");
+
+            // Always remove the mapping's replay directory, even if recording is disabled.
+            // The removal flag prevents new store opens/restarts during cleanup.
+            var directory = rt.Config.DataLog.ReplayDirectory(rt.Config.Id);
+            await Task.Run(() =>
+            {
+                try
+                {
+                    Directory.Delete(directory, recursive: true);
+                    LogX.Info($"已删除映射历史日志：{directory}");
+                }
+                catch (DirectoryNotFoundException) when (!Directory.Exists(directory))
+                {
+                    // A mapping may never have recorded any logs.
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"回溯日志清理失败（{directory}）：{ex.Message}。请释放文件占用或检查权限后重试。", ex);
+                }
+            });
+
+            // Keep the stopped runtime retryable if either history deletion fails.
+            if (ClientHistoryStore.Shared is { } history)
+                await history.DeleteMappingAsync(rt.Config.Id);
+            await rt.DisposeAsync();
+            lock (_gate) _mappings.Remove(rt);
+        }
+        catch
+        {
+            rt.CancelRemoval();
+            throw;
+        }
         LogX.Info($"已删除映射「{rt.Config.Name}」");
         MappingsChanged?.Invoke();
     }

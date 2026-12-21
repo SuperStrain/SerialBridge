@@ -39,6 +39,11 @@ public static class ReplayQuery
     {
         lock (mapping.ReplayLifecycleGate)
         {
+            if (mapping.IsRemoving)
+            {
+                owned = false;
+                return null;
+            }
             var capture = mapping.Capture;
             var active = capture is { WriterCompleted: false }
                 ? (readOnly ? capture.ReplayStore : capture.OpenReplayForBrowsing())
@@ -76,6 +81,7 @@ public static class ReplayQuery
     {
         lock (mapping.ReplayLifecycleGate)
         {
+            if (mapping.IsRemoving) return false;
             if (mapping.Capture is { WriterCompleted: false } capture)
                 return capture.ResetReplay();
             var directory = mapping.Config.DataLog.ReplayDirectory(mapping.Config.Id);
