@@ -527,7 +527,7 @@ public sealed class ReplaySegmentStore : IDisposable
     /// 不代表用户要丢弃历史，只有持续孤儿超过该期限才认定可清理。</summary>
     public static readonly TimeSpan OrphanGracePeriod = TimeSpan.FromDays(7);
     private const string OrphanMarkFile = "serialbridge-orphan.json";
-    /// <summary>用户显式保留标记：删除映射时选择“仅删除映射，保留历史日志”
+    /// <summary>旧版本用户显式保留标记：删除映射时选择“仅删除映射，保留历史日志”
     /// 后写入。带此标记的目录永久保留，不参与孤儿清扫。</summary>
     public const string RetainedMarkFile = "serialbridge-retained.json";
 
@@ -543,8 +543,8 @@ public sealed class ReplaySegmentStore : IDisposable
     /// 时间，与目录修改时间无关）；孤儿持续超过 <see cref="OrphanGracePeriod"/>
     /// 才删除。映射恢复引用时清除标记（取消孤儿状态）。标记损坏时按当前
     /// 时间重置——宁可多宽限，不可误删。带 <see cref="RetainedMarkFile"/> 显式
-    /// 保留标记的目录（用户删除映射时明确选择保留历史）永久跳过清扫。
-    /// 用户删除映射时选择“删除历史”、清空历史与容量淘汰均不走此路径，
+    /// 保留标记的目录（旧版本用户明确选择保留历史）永久跳过清扫。
+    /// 删除映射时同步删除历史、清空历史与容量淘汰均不走此路径，
     /// 行为不变。</summary>
     public static OrphanSweepResult SweepOrphanDirectories(string root, IReadOnlySet<Guid> liveIds,
         DateTimeOffset? utcNow = null, TimeSpan? gracePeriod = null)
