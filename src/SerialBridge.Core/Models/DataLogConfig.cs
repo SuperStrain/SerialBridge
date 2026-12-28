@@ -6,6 +6,10 @@ public enum DataLogTextEncoding { Utf8, Gbk }
 /// <summary>串口日志（数据落盘）配置。</summary>
 public sealed class DataLogConfig
 {
+    public const int DefaultMaxStorageMB = 60;
+    public const int MinStorageMB = 60;
+    public const int MaxAllowedStorageMB = 102400;
+
     /// <summary>是否启用（启用时必须已选择存储目录）。</summary>
     public bool Enabled { get; set; } = true;
 
@@ -21,7 +25,7 @@ public sealed class DataLogConfig
     /// <summary>日志保留天数（仅旧版文本日志路径使用，回溯路径无时间限制）。</summary>
     public int RetentionDays { get; set; } = 30;
     /// <summary>存储容量上限（MB）：超限按最旧优先淘汰，无时间限制。</summary>
-    public int MaxStorageMB { get; set; } = 512;
+    public int MaxStorageMB { get; set; } = DefaultMaxStorageMB;
 
     public string ReplayDirectory(Guid mappingId) => System.IO.Path.Combine(
         string.IsNullOrWhiteSpace(Directory) ? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SerialBridge", "captures") : System.IO.Path.Combine(Directory, "SerialBridge-replay"),
