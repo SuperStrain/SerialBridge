@@ -47,7 +47,7 @@ public partial class MappingEditViewModel : ObservableObject
     [ObservableProperty] private string _dataLogDirectory = "";
     [ObservableProperty] private int _dataLogFormatIndex;       // 0=文本 1=HEX
     [ObservableProperty] private int _dataLogEncodingIndex;     // 0=UTF-8 1=GBK（仅文本模式）
-    [ObservableProperty] private string _dataLogMaxFileMBText = "512";
+    [ObservableProperty] private string _dataLogMaxFileMBText = DataLogConfig.DefaultMaxStorageMB.ToString();
     [ObservableProperty] private bool _autoReconnect = true;
     [ObservableProperty] private string _reconnectSecondsText = "3";
     [ObservableProperty] private bool _autoStart;
@@ -154,8 +154,8 @@ public partial class MappingEditViewModel : ObservableObject
             return Fail("多客户端模式的最大连接数应在 2 – 64 之间。");
         if (!double.TryParse(ReconnectSecondsText, out var secs) || secs < 0.5 || secs > 60)
             return Fail("自动重连间隔应在 0.5 – 60 秒之间。");
-        if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < 64 or > 102400)
-            return Fail("容量上限应在 64 – 102400 MB 之间。");
+        if (!int.TryParse(DataLogMaxFileMBText, out var maxFile) || maxFile is < DataLogConfig.MinStorageMB or > DataLogConfig.MaxAllowedStorageMB)
+            return Fail($"容量上限应在 {DataLogConfig.MinStorageMB} – {DataLogConfig.MaxAllowedStorageMB} MB 之间。");
 
         // 历史日志 API 端点冲突：同时检查实际运行端点与待生效配置（两者可能不同，
         // 因为端口/远程访问修改需重启才生效）。升级场景下持有优先权的原有映射放行。

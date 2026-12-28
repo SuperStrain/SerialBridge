@@ -117,7 +117,7 @@ Regular TCP clients and human-operated terminals work too. **SerialBridge is a t
 SerialBridge records serial data per mapping by default while the mapping is running, even when no terminal or agent is connected. Agents and developers can investigate startup logs, past errors, and device activity without maintaining a live serial session.
 
 - **Local replay:** Open **Serial Log Replay** on a mapping to browse older and newer logs, toggle timestamps, search, export a selected range, or clear history.
-- **Persistent storage:** Each mapping has a configurable directory and capacity (512 MB by default). The oldest data is evicted when the capacity is exceeded; there is no fixed time-based retention limit. UTF-8 / GBK text and bidirectional HEX recording are supported.
+- **Persistent storage:** Each mapping has a configurable directory and capacity (60 MB by default). The oldest data is evicted when the capacity is exceeded; there is no fixed time-based retention limit. UTF-8 / GBK text and bidirectional HEX recording are supported.
 - **Read-only History HTTP API (1.1):** Discover mappings and capabilities, inspect available ranges, read, search, tail, retrieve context, and calculate statistics without consuming a live serial TCP client slot.
 - **Agent tooling:** The included `serial_history.py` supports time-window queries, keyword and regex search, record context, cursor pagination, JSON/JSONL output, and data-completeness indicators.
 
