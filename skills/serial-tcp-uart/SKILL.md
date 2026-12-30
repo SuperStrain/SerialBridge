@@ -184,15 +184,21 @@ python -X utf8 .\serial_history.py --host 127.0.0.1 --mapping-port 9001 tail --l
 
 ### Agent 推荐工作流
 
-先 capabilities 发现功能，再 list/range 确认映射与数据覆盖范围；随后优先 stats 或
-search --count-only 缩小问题范围。根据命中时间或 record_id 使用 context、tail 或
-短时间窗 read/search 获取必要正文。不要默认读取整个历史库。
-分页优先使用 Cursor（连续快照、可续读、效率高）；offset 仅作为旧版服务端的兼容回退，
-不要用 offset 做大容量全量遍历（每页都从头重枚举，成本随页数平方增长）。
-分析陌生日志的推荐顺序：capabilities → range → stats（时间桶+关键词密度）→
-search count_only（量化）→ context（record_id 精确定位）→ 短窗 read/tail 取正文，
-以此降低请求次数、响应体积与 Token 消耗。查询结果要检查 status/truncated/next_cursor，
-partial 与截断必须按元数据续读，不得当作完整结论。
+首次连接用 `capabilities` 确认功能。已知映射和时间窗时可直接查询，无需每次重复发现。
+先用 `range` 看可用边界与缺失风险，再用 `stats` 或 `search --count-only` 缩小时间范围。
+需要正文时优先短窗 `read`、`tail` 或 `search --show-ids`，再按 record_id 查 `context`。
+同一毫秒可能有多条日志，时间戳不能替代记录 ID。不要默认遍历整个历史库。
+
+- `range` 默认只显示摘要。gaps_included=false 表示未展开，gap_count 仍是全库总数。
+  排查长时间无输出时，用 `range --min-gap 5m --include-gaps --gap-limit 20`。
+  若 next_gap_offset 非空，保持过滤条件，追加 `--gap-offset <值>` 继续。明细按当前快照取页，
+  storage_revision 或最早时间变化后应重新核对。loss_interval_count 大于 5 时用 `--include-loss` 展开。
+- `stats` 默认省略单桶重复数组、零命中的分桶计数和各桶首末命中时间。用 `--full` 查看全部字段。
+  只有查询完整且匹配行数为 0 时，才能认定该关键词各桶均未匹配。
+- 日志默认按 UTC 毫秒显示，首条和跨日时带日期。上下文的锚点、带前后文的搜索命中行标有
+  `>` 和记录 ID，`[incomplete]` 表示日志片段。程序解析请用 JSON/JSONL，设备正文也可能含有这些符号。
+- 优先使用 Cursor 连续读固定快照。Offset 只用于旧服务兼容，每页重扫，持续录制时位置可能变化。
+  检查退出码、status、truncated 和续读字段，partial 不能作为完整结论。
 
 以下以 Linux 命令为例；Windows 将 `python3 serial_history.py` 替换为 `python -X utf8 .\serial_history.py`，其余参数不变。远程访问时两种平台均显式指定 `--host`。
 
@@ -203,14 +209,15 @@ python3 serial_history.py --mapping-port 9001 range
 python3 serial_history.py --mapping-port 9001 stats --last 1h --keywords error,timeout --buckets 12
 python3 serial_history.py --mapping-port 9001 search --last 1h --keywords error,timeout --operator or --count-only
 python3 serial_history.py --mapping-port 9001 tail --limit 50
-python3 serial_history.py --mapping-port 9001 read --last 10m --format jsonl --max-output-lines 100
+python3 serial_history.py --mapping-port 9001 read --last 10m --max-output-lines 100
+python3 serial_history.py --mapping-port 9001 search --last 1h --keyword error --show-ids --max-output-lines 10
 python3 serial_history.py --mapping-port 9001 context --record-id '<返回的 record_id>' --before-lines 10 --after-lines 10
 ```
 
 | 参数 | 说明 |
 |---|---|
 | --host / --api-port | 服务地址与端口 |
-| --mapping-port / --mapping-id | 选择映射；list、capabilities 不需要映射 |
+| --mapping-port / --mapping-id | 选择映射，list 可按映射过滤，capabilities 无需映射 |
 | --start / --end | 带时区的 ISO 8601 时间 |
 | --last / --anchor | 相对范围，s/m/h/d；默认以最新日志为基准，now 为客户端当前时间 |
 | --keyword / --keywords | 单关键词或逗号分隔多个关键词 |
@@ -218,13 +225,18 @@ python3 serial_history.py --mapping-port 9001 context --record-id '<返回的 re
 | --regex / --case-sensitive | .NET 正则及大小写选项 |
 | --count-only | search 仅统计匹配行 |
 | --limit / --max-bytes | 单次请求记录数及服务端响应容量 |
-| --format | read/search 支持 text、json、jsonl；其他动作返回 JSON |
-| --max-output-lines / --max-output-bytes | 本地 stdout 预算 |
+| --format | read/search/tail/context 支持 agent（默认）、text（完整时间戳）、json、jsonl。其他操作输出 JSON |
+| --show-ids | agent 模式逐条显示 record_id |
+| --full | 原有完整输出，包括 range 全量明细、stats 数组、capabilities 参数表、read/search 逐页元数据。tail/context 恢复 JSON 信封，tail 默认 500 行 |
+| --min-gap / --include-gaps | 筛选至少 60s 的无记录区间、展开明细。可用 --start 和 --end 限定重叠范围 |
+| --gap-limit / --gap-offset | 明细每页 1–2000 条，默认 50。从第 0 条起算，任一参数都会展开明细 |
+| --include-loss | 返回已保留的全部丢失区间，与 gaps 分开 |
+| --max-output-lines / --max-output-bytes | 日志 stdout 默认 2000 条、65536 字节。tail 默认取最近 50 条，context 默认前后各 20 条 |
 | --order | asc 或 desc，倒序需要 Cursor |
 | --max-matches | 每页匹配数限制 |
 | --max-records | tail/context 返回记录上限 |
 | --overflow-file | 保存 stdout 超限记录的 JSONL 新文件 |
-| --capture | read/search 保存已取得的正文；续读时追加 |
+| --capture | 保存全部已取得记录。agent、tail/context 使用 JSONL，read/search 手动续读时追加 |
 | --pagination | auto/cursor/offset；自动发现新版能力，旧版回退 Offset |
 | --cursor / --offset / --one-page | 手动续读或只取一页 |
 
@@ -233,14 +245,20 @@ Cursor 为短期服务端会话，不是永久书签。闲置约 60 秒后过期
 Cursor 失效——只要存储路径与快照数据未变，续读结果与首签发的快照一致，不含停机
 期间新增的日志；清空、淘汰、缺失或存储路径变化才返回 409。遇到 409 不要盲目重试
 旧 Cursor，应重新确认 range 并使用新的查询，按记录 ID 核对重复数据。
-脚本会对 429 做有限退避重试。read/search 的分页元数据输出到 stderr。
+脚本会对 429 做有限退避重试。读取日志时，自动分页默认只在 stderr 汇总一次，保留最终续读标识。
+`tail/context --format json` 保留含 records 的信封。`search --count-only` 把计数与状态一起写入 stdout。
+旧服务不支持 range_summary 时，脚本会在本地对完整 range 做摘要，仍受旧服务 512 KiB 限制。
+如 range 返回 413，可直接用带起止时间的 read/search/stats，或在支持 relative_time 时用 --last。
 如果本地预算不足以容纳整页，local_omitted_records 会大于零；下一页 Cursor 不会补发
-本页未显示的记录。脚本将其保存到 stderr 指示的 overflow_file（JSONL），或已指定的 capture_file。先读取保存的记录，再使用 next_cursor；注意安全清理临时日志。
+本页未显示的记录。脚本将其保存到 stderr 指示的 overflow_file（JSONL），或已指定的 capture_file。
+tail 超限优先显示最新记录，context 优先显示锚点及附近记录。local_start_index 是可见窗口在已取记录中的
+起始位置（从 0 计）。overflow_file 保持原顺序，前 local_start_index 条排在可见窗口之前，其余在之后。
+先读取保存的记录，再使用 next_cursor。使用后安全清理临时日志。
 
 ### 结果解释与安全约束
 
 - 检查 status、truncated、truncated_reason、next_cursor/next_offset 及进程退出码；
-  退出码 2 代表查询或本地输出不完整，不能据此认定没有匹配。旧版可能缺少 status。
+  退出码 2 也可能表示仍有区间明细页、查询或本地输出不完整，不能据此认定没有匹配。旧版可能缺少 status。
 - requested_start/end 是请求范围；effective_start/end 是可用范围交集，不保证每个时刻都有数据。
 - known_missing_data、evicted、persisted_dropped_blocks、persisted_dropped_bytes、loss_intervals、dropped_blocks 表示已知缺失风险；gaps 是无记录区间，
   不等于日志丢失。尚不能确定历史数据完全无缺失。

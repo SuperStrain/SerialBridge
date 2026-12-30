@@ -134,6 +134,8 @@ python3 skills/serial-tcp-uart/scripts/serial_history.py \
   --keywords error,timeout --buckets 12
 ```
 
+The CLI summarizes `range` and `stats` by default. Use `range --include-gaps --min-gap 5m` to inspect long gaps, `--full` for the original detailed output, and `--format jsonl` for individual log records with IDs. `tail` now defaults to 50 records. Direct HTTP calls retain their original defaults and support `range?mapping_port=9001&summary=1`.
+
 Start with the available range and statistics, then narrow the search and fetch context. Prefer cursor pagination for large traversals. Check response status and truncation indicators; recorded history may be incomplete due to eviction or capture failures.
 
 The default token is public, and HTTP is unencrypted. Use a trusted LAN only; do not expose this service directly to the Internet. See the [replay user guide](docs/用户使用说明.md#62-日志回溯) and [History API reference](skills/serial-tcp-uart/references/history-api.md) (Chinese).

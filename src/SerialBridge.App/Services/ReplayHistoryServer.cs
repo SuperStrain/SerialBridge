@@ -361,7 +361,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                 max_stats_buckets = 256,
                 parameters = new
                 {
-                    mappings = Array.Empty<string>(), range = new[] { "mapping_id", "mapping_port" },
+                    mappings = Array.Empty<string>(), range = new[] { "mapping_id", "mapping_port", "summary", "include_gaps", "gap_limit", "gap_offset", "min_gap_ms", "start", "end", "include_loss" },
                     read = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "pagination", "cursor", "offset", "order", "limit", "max_bytes", "timestamp" },
                     search = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "pagination", "cursor", "offset", "order", "limit", "max_bytes", "timestamp", "keyword", "keywords", "exclude", "operator", "regex", "case", "count_only", "before_lines", "after_lines", "max_matches" },
                     stats = new[] { "mapping_id", "mapping_port", "start", "end", "last", "anchor", "keyword", "keywords", "case", "buckets" },
@@ -369,7 +369,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
                     context = new[] { "mapping_id", "mapping_port", "record_id", "utc_ms", "before_lines", "after_lines", "max_records", "max_bytes" },
                     capabilities = Array.Empty<string>()
                 },
-                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches", "descending" }
+                features = new[] { "record_id", "line_completeness", "query_status", "max_bytes", "relative_time", "statistics", "tail", "context", "keyword_boolean", "count_only", "search_context", "max_matches", "descending", "range_summary" }
             }, 200);
             return;
         }
@@ -399,34 +399,7 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
         if (mapping is null) { await json(new { error = "mapping_not_found" }, 404); return; }
         if (path == "/api/v1/history/range")
         {
-            var r = ReplayQuery.GetRange(mapping, readOnly: true);
-            var gaps = ReplayQuery.GetGaps(mapping, capturedRange: r);
-            await json(new
-            {
-                mapping_id = mapping.Config.Id,
-                earliest_utc_ms = r.Earliest,
-                latest_utc_ms = r.Latest,
-                size_bytes = r.Bytes,
-                evicted = r.Evicted,
-                known_missing_data = r.HasMissingData,
-                storage_revision = r.Revision,
-                evicted_note = r.Evicted ? "早期日志已按存储容量淘汰" : "",
-                capacity_bytes = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
-                recording = mapping.Capture?.State == CaptureState.Recording,
-                dropped_blocks = mapping.Capture?.DroppedBlocks ?? 0,
-                persisted_dropped_blocks = r.DroppedBlocks,
-                persisted_dropped_bytes = r.DroppedBytes,
-                loss_intervals = (r.Snapshot?.LossIntervals ?? Array.Empty<SerialBridge.Core.Capture.ReplaySegmentIndex.Loss>()).Select(l => new
-                {
-                    first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs,
-                    blocks = l.Blocks, bytes = l.Bytes
-                }),
-                gap_count = gaps.Count,
-                gaps = gaps.Select(g => new { start_utc_ms = g.StartUtcMs, end_utc_ms = g.EndUtcMs }),
-                missing_note = gaps.Count > 0
-                    ? "earliest~latest 之间存在无记录区间（串口无输出、断开、停机或记录中断），不代表完整连续记录"
-                    : "",
-            }, 200);
+            await WriteRangeAsync(mapping, q, json);
             return;
         }
         var available = ReplayQuery.GetRange(mapping, readOnly: true);
@@ -580,6 +553,89 @@ public sealed class ReplayHistoryServer : IAsyncDisposable
             evicted = available.Evicted,
             end,
         }, 200);
+    }
+
+    private static Task WriteRangeAsync(SerialBridge.Core.Bridge.MappingRuntime mapping,
+        NameValueCollection q, Func<object, int, Task> json)
+    {
+        // Existing callers (including older scripts passing unrelated options) get the original envelope.
+        bool summary = q["summary"] is "1" or "true";
+        bool details = q["include_gaps"] is "1" or "true";
+        bool includeLoss = q["include_loss"] is "1" or "true";
+        if (q["summary"] is not (null or "0" or "false" or "1" or "true"))
+            return json(new { error = "invalid_summary" }, 400);
+        int limit = 50, offset = 0;
+        long from = long.MinValue, to = long.MaxValue, minimum = 60000;
+        if (summary && (q["include_gaps"] is not (null or "0" or "false" or "1" or "true") ||
+            q["include_loss"] is not (null or "0" or "false" or "1" or "true") ||
+            (q["start"] is null) != (q["end"] is null) ||
+            q["start"] is not null && (!long.TryParse(q["start"], out from) || !long.TryParse(q["end"], out to) || from > to) ||
+            q["min_gap_ms"] is not null && (!long.TryParse(q["min_gap_ms"], out minimum) || minimum < 60000) ||
+            q["gap_limit"] is not null && (!details || !int.TryParse(q["gap_limit"], out limit) || limit is < 1 or > 2000) ||
+            q["gap_offset"] is not null && (!details || !int.TryParse(q["gap_offset"], out offset) || offset < 0)))
+            return json(new { error = "invalid_gap_query" }, 400);
+
+        var r = ReplayQuery.GetRange(mapping, readOnly: true);
+        var gaps = ReplayQuery.GetGaps(mapping, capturedRange: r);
+        var loss = r.Snapshot?.LossIntervals ?? Array.Empty<ReplaySegmentIndex.Loss>();
+        var result = new Dictionary<string, object?>
+        {
+            ["mapping_id"] = mapping.Config.Id,
+            ["earliest_utc_ms"] = r.Earliest, ["latest_utc_ms"] = r.Latest,
+            ["size_bytes"] = r.Bytes, ["evicted"] = r.Evicted, ["known_missing_data"] = r.HasMissingData,
+            ["storage_revision"] = r.Revision,
+            ["evicted_note"] = r.Evicted ? "早期日志已按存储容量淘汰" : "",
+            ["capacity_bytes"] = (long)mapping.Config.DataLog.MaxStorageMB * 1024 * 1024,
+            ["recording"] = mapping.Capture?.State == CaptureState.Recording,
+            ["dropped_blocks"] = mapping.Capture?.DroppedBlocks ?? 0,
+            ["persisted_dropped_blocks"] = r.DroppedBlocks, ["persisted_dropped_bytes"] = r.DroppedBytes,
+            ["gap_count"] = gaps.Count,
+            ["missing_note"] = gaps.Count > 0
+                ? "earliest~latest 之间存在无记录区间（串口无输出、断开、停机或记录中断），不代表完整连续记录" : ""
+        };
+        if (!summary || includeLoss || loss.Count <= 5)
+            result["loss_intervals"] = loss.Select(l => new
+            {
+                first_utc_ms = l.FirstUtcMs, last_utc_ms = l.LastUtcMs, blocks = l.Blocks, bytes = l.Bytes
+            });
+        static object Describe(ReplayQuery.Gap gap) => new { start_utc_ms = gap.StartUtcMs, end_utc_ms = gap.EndUtcMs };
+        if (!summary)
+        {
+            result["gaps"] = gaps.Select(Describe);
+            return json(result, 200);
+        }
+
+        // Keep the summary bounded. Only materialize the requested page, even for long quiet histories.
+        var page = new List<object>();
+        ReplayQuery.Gap? longest = null;
+        int count = 0, longCount = 0;
+        foreach (var gap in gaps)
+        {
+            long duration = gap.EndUtcMs - gap.StartUtcMs;
+            if (gap.StartUtcMs > to || gap.EndUtcMs < from || duration < minimum) continue;
+            if (duration >= 300000) longCount++;
+            if (longest is null || duration > longest.EndUtcMs - longest.StartUtcMs) longest = gap;
+            if (details && count >= offset && page.Count < limit) page.Add(Describe(gap));
+            count++;
+        }
+        result["gap_threshold_ms"] = minimum;
+        result["filtered_gap_count"] = count;
+        result["gaps_ge_5min"] = longCount;
+        result["longest_gap"] = longest is null ? null : Describe(longest);
+        result["gaps_included"] = details;
+        if (details)
+        {
+            result["gaps"] = page;
+            result["gap_offset"] = offset;
+            result["next_gap_offset"] = offset + page.Count < count ? offset + page.Count : null;
+        }
+        result["loss_interval_count"] = loss.Count;
+        if (!result.ContainsKey("loss_intervals"))
+        {
+            result["loss_first_utc_ms"] = loss.Min(l => l.FirstUtcMs);
+            result["loss_last_utc_ms"] = loss.Max(l => l.LastUtcMs);
+        }
+        return json(result, 200);
     }
 
     // Delay emission by the requested leading context so overlapping hit
