@@ -18,7 +18,7 @@ on:
           - manual_release
           - retry_auto_release
   schedule:
-    # Daily eligibility check; releases are at least 4 days apart.
+    # Daily check for unpublished product changes after the 4-day interval.
     - cron: '17 3 * * *'
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
   release-check:
     runs-on: ubuntu-latest
     outputs:
+      package_changed: ${{ steps.changes.outputs.package_changed }}
       eligible: ${{ steps.check.outputs.eligible }}
       version: ${{ steps.check.outputs.version }}
       source_sha: ${{ steps.check.outputs.source_sha }}
@@ -47,6 +48,12 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_release_notes.py -v
       - name: Validate SerialBridge UART session protocol
         run: python3 -m unittest discover -s tests -p test_serial_session.py -v
+      - name: Check application and installer changes in this push
+        id: changes
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python3 scripts/release_eligibility.py --check-changes "$BEFORE_SHA" "$GITHUB_SHA"
       - name: Determine release eligibility and version
         id: check
         if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_mode != 'build_only') }}
@@ -103,7 +110,11 @@ jobs:
 
   package:
     needs: [release-check, test]
-    if: ${{ github.event_name != 'pull_request' && needs.test.result == 'success' }}
+    # Keep CI tests on every push. Only main push artifacts use the push diff;
+    # scheduled releases check the full diff from the latest stable release.
+    if: >-
+      github.event_name != 'pull_request' && needs.test.result == 'success' &&
+      (github.event_name != 'push' || github.ref_type == 'tag' || needs.release-check.outputs.package_changed == 'true')
     runs-on: windows-latest
     # Prevent concurrent main, tag and scheduled release packaging/publishing.
     concurrency:
