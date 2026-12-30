@@ -2,6 +2,7 @@
 """Read SerialBridge history without opening a serial TCP session."""
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import random
@@ -35,6 +36,12 @@ def emit(value, budget=None):
     if budget is not None and len(data) > budget:
         raise ValueError(f"JSON requires {len(data)} bytes; increase --max-output-bytes or narrow the query")
     sys.stdout.buffer.write(data)
+
+
+def write_metadata(info):
+    # stdout is binary-buffered. Drain it before stderr can overtake the records.
+    sys.stdout.buffer.flush()
+    print(compact(info), file=sys.stderr, flush=True)
 
 
 def duration_ms(value):
@@ -429,6 +436,7 @@ def output_pages(args, params, request, neighborhood):
     if args.format == "json" and not envelope:
         remaining -= 3  # [] and newline
     collected = []
+    pending_reports = []
     day = None
     pages = returned = omitted = matches = 0
     has_matches = False
@@ -436,6 +444,11 @@ def output_pages(args, params, request, neighborhood):
     first_visible = 0
     last = None
     risks = {}
+
+    def emit_array():
+        emit(collected)
+        for info in pending_reports:
+            write_metadata(info)
 
     def report(page, skipped):
         info = {k: v for k, v in page.items() if k != "records"}
@@ -470,8 +483,11 @@ def output_pages(args, params, request, neighborhood):
                 for key in ("order", "returned_count", "local_omitted_records"):
                     info.pop(key, None)
             emit(info, args.max_output_bytes)
+        elif args.full and args.format == "json" and not envelope:
+            # A single JSON array is emitted only after all pages have been collected.
+            pending_reports.append(info)
         else:
-            print(compact(info), file=sys.stderr)
+            write_metadata(info)
 
     try:
         while True:
@@ -566,13 +582,23 @@ def output_pages(args, params, request, neighborhood):
                     params.pop("anchor")
                     params.update(start=page["requested_start"], end=page["requested_end"])
                 params["offset"] = offset
-    except (OSError, ValueError, RuntimeError, SystemExit):
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError, SystemExit):
         if last is not None and not envelope and args.format == "json" and not args.count_only:
-            emit(collected)
-        if last is not None and not args.full:
-            print(compact(dict(status="partial", pages=pages, fetched_records=returned,
-                               local_omitted_records=omitted, capture_file=args.capture,
-                               overflow_file=overflow_path if overflow else None, **risks)), file=sys.stderr)
+            emit_array()
+        if last is not None and (not args.full or args.count_only):
+            info = dict(status="partial", truncated=True, pages=pages, fetched_records=returned,
+                        local_omitted_records=omitted, capture_file=args.capture,
+                        overflow_file=overflow_path if overflow else None, **risks)
+            for key in ("next_cursor", "next_offset", "requested_start", "requested_end",
+                        "effective_start", "effective_end", "order"):
+                if last.get(key) is not None:
+                    info[key] = last[key]
+            if has_matches:
+                info["matched_count"] = matches
+            if info.get("next_cursor"):
+                # A lost response may mean the server already consumed this single-use cursor.
+                info["cursor_may_be_invalid"] = True
+            write_metadata(info)
         raise
     finally:
         if output:
@@ -581,13 +607,16 @@ def output_pages(args, params, request, neighborhood):
             overflow.close()
 
     if envelope:
-        if omitted:
-            report(page, omitted)
-            page.update(records=collected, returned_count=len(collected))
-        emit(page, args.max_output_bytes)
+        try:
+            visible = dict(page, records=collected, returned_count=len(collected)) if omitted else page
+            emit(visible, args.max_output_bytes)
+        finally:
+            # Preserve the overflow path even when the envelope itself exceeds the budget.
+            if omitted:
+                report(page, omitted)
     else:
         if args.format == "json" and not args.count_only:
-            emit(collected)
+            emit_array()
         if not args.full or args.count_only:
             report(page, omitted)
     return 2 if incomplete or omitted else 0
@@ -600,6 +629,7 @@ if __name__ == "__main__":
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         sys.exit(main())
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+        sys.stdout.buffer.flush()
         print(str(exc), file=sys.stderr)
         sys.exit(2)
