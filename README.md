@@ -136,6 +136,8 @@ python3 skills/serial-tcp-uart/scripts/serial_history.py \
   --keywords error,timeout --buckets 12
 ```
 
+脚本默认显示 `range` 和 `stats` 摘要，`tail` 默认取最近 50 条。用 `range --include-gaps --min-gap 5m` 查看较长的无记录区间，`--full` 获取原有详细输出，`--format jsonl` 获取含记录 ID 的结构化日志。直接调用 HTTP 时保留原有默认值，可用 `range?mapping_port=9001&summary=1` 获取摘要。
+
 推荐先确认日志范围，再用统计、搜索与上下文缩小问题范围；大范围遍历优先使用 Cursor，而非 Offset。历史日志可能因容量淘汰或记录异常而不完整，分析时应检查返回状态。
 
 默认令牌为公开值，HTTP 不加密；请仅在可信局域网中使用，不要直接暴露至公网。详见 [日志回溯使用说明](docs/用户使用说明.md#62-日志回溯) · [History API 参考](skills/serial-tcp-uart/references/history-api.md)。
